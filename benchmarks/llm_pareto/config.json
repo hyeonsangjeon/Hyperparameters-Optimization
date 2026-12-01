@@ -1,0 +1,115 @@
+{
+  "cohort": {
+    "name": "LLM decoding, reasoning effort, and LoRA cohort",
+    "n_items": 360,
+    "workloads": [
+      "short_factual",
+      "multi_step_reasoning",
+      "domain_adaptation_mcqa"
+    ],
+    "digest": "f0df4addf95523dfd5c414e7e92d146f141bde54efb5d27e2f5276b599dc3140",
+    "baseline_params": {
+      "backend": "hf_peft",
+      "lora_rank": 16,
+      "lora_alpha_ratio": 2.0,
+      "learning_rate": 0.0002,
+      "quantization": "bf16",
+      "reasoning_effort": "none",
+      "temperature": 0.7,
+      "top_p": 0.95
+    }
+  },
+  "experiment": {
+    "mode": "quick",
+    "n_trials": 24,
+    "cv_folds": 3,
+    "seeds": [
+      17,
+      42,
+      91,
+      103,
+      211
+    ],
+    "methods": [
+      "Grid",
+      "Random",
+      "NSGA-II",
+      "MOTPE"
+    ],
+    "test_size": 0.2,
+    "hv_ref_error": 1.0,
+    "hv_ref_cost": 8.0,
+    "parameter_bounds": {
+      "backend": [
+        "hf_peft",
+        "unsloth"
+      ],
+      "lora_rank": [
+        4,
+        8,
+        16,
+        32,
+        64
+      ],
+      "lora_alpha_ratio": [
+        1.0,
+        2.0
+      ],
+      "learning_rate": [
+        5e-05,
+        0.001
+      ],
+      "quantization": [
+        "bf16",
+        "int4_ptq",
+        "int4_qat"
+      ],
+      "reasoning_effort": [
+        "none",
+        "low",
+        "medium",
+        "high"
+      ],
+      "temperature": [
+        0.0,
+        1.0
+      ],
+      "top_p": [
+        0.6,
+        1.0
+      ]
+    },
+    "grid_space": {
+      "backend": [
+        "hf_peft",
+        "unsloth"
+      ],
+      "lora_rank": [
+        16
+      ],
+      "lora_alpha_ratio": [
+        2.0
+      ],
+      "learning_rate": [
+        0.0002
+      ],
+      "quantization": [
+        "bf16",
+        "int4_ptq",
+        "int4_qat"
+      ],
+      "reasoning_effort": [
+        "none",
+        "low",
+        "medium",
+        "high"
+      ],
+      "temperature": [
+        0.2
+      ],
+      "top_p": [
+        0.95
+      ]
+    }
+  }
+}

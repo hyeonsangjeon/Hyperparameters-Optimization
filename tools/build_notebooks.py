@@ -18,6 +18,10 @@ OUTPUTS = {
     "ko": ROOT / "HyperParameterInspect.ipynb",
     "en": ROOT / "HyperParameterInspect_EN.ipynb",
 }
+LLM_PARETO_OUTPUTS = {
+    "ko": ROOT / "LLMParetoSearch.ipynb",
+    "en": ROOT / "LLMParetoSearch_EN.ipynb",
+}
 EXECUTION_MODE = "quick"
 EXECUTION_ENV = {
     "HPO_MODE": EXECUTION_MODE,
@@ -67,6 +71,8 @@ CELLS = [
         > 같은 검증 분할과 계산 예산에서 각 방법의 **품질·속도·안정성**을 직접 측정합니다.
 
         [English notebook](HyperParameterInspect_EN.ipynb) ·
+        [Chapter 2: LLM Pareto 탐색](LLMParetoSearch.ipynb) ·
+        [Agent Skill (`SKILL.md`)](skills/hpo-experiment-design/SKILL.md) ·
         [한국어 README](README_KR.md) · [Project README](README.md)
 
         **GitHub 미리보기에는 `quick` 모드로 실행한 표와 차트가 포함되어 있습니다.**
@@ -84,6 +90,8 @@ CELLS = [
         > compute budget.
 
         [한국어 노트북](HyperParameterInspect.ipynb) ·
+        [Chapter 2: LLM Pareto Search](LLMParetoSearch_EN.ipynb) ·
+        [Agent Skill (`SKILL.md`)](skills/hpo-experiment-design/SKILL.md) ·
         [한국어 README](README_KR.md) · [Project README](README.md)
 
         **The GitHub preview includes tables and charts executed in `quick` mode.**
@@ -617,6 +625,15 @@ CELLS = [
         실행시간은 환경 잡음이 크므로 목적함수에는 결정적인 복잡도 proxy를 사용하고,
         선택된 Pareto knee 모델의 실제 예측시간은 별도로 측정합니다. Pareto frontier의
         어떤 점도 다른 점보다 두 목적 모두에서 나쁘지 않습니다.
+
+        > **다음 장으로 이어가기 (Chapter 2 — LLM 다목적 Pareto 탐색):**
+        > 같은 누수 없는 다목적 Pareto 방법론을 LLM 디코딩(`temperature`, `top_p`),
+        > `reasoning_effort`, LoRA(`hf_peft` vs `unsloth`)·양자화(`bf16`/`int4_ptq`/`int4_qat`)의
+        > 정확도-비용 트레이드오프로 확장한
+        > [Chapter 2: LLM Pareto 탐색 (`LLMParetoSearch.ipynb`)](LLMParetoSearch.ipynb)을 이어서 학습할 수 있습니다.
+        > 실측 H100 GPU 및 라이브 API 벤치마크는 컴패니언 저장소
+        > [`hyeonsangjeon/tune-shrink-serve`](https://github.com/hyeonsangjeon/tune-shrink-serve)와
+        > [`hyeonsangjeon/when-reasoning-pays-off`](https://github.com/hyeonsangjeon/when-reasoning-pays-off)에서 다룹니다.
         """,
         """
         ## 8. Multi-objective: optimize more than accuracy
@@ -631,6 +648,15 @@ CELLS = [
         complexity proxy and measures actual prediction time separately for the selected
         Pareto-knee model. No point on the Pareto frontier is worse than another point
         on both objectives.
+
+        > **Continue to Chapter 2 (LLM Multi-Objective Pareto Search):**
+        > Extend the same zero-leakage multi-objective Pareto protocol to LLM decoding
+        > (`temperature`, `top_p`), `reasoning_effort`, and LoRA (`hf_peft` vs `unsloth`) /
+        > quantization (`bf16`/`int4_ptq`/`int4_qat`) quality-cost trade-offs in
+        > [Chapter 2: LLM Pareto Search (`LLMParetoSearch_EN.ipynb`)](LLMParetoSearch_EN.ipynb).
+        > For hardware- and API-measured companion benchmarks, see
+        > [`hyeonsangjeon/tune-shrink-serve`](https://github.com/hyeonsangjeon/tune-shrink-serve) and
+        > [`hyeonsangjeon/when-reasoning-pays-off`](https://github.com/hyeonsangjeon/when-reasoning-pays-off).
         """,
     ),
     code(
@@ -863,9 +889,704 @@ CELLS = [
 ]
 
 
-def build_notebook(language: str) -> nbformat.NotebookNode:
+LLM_PARETO_CELLS = [
+    md(
+        """
+        <div align="center">
+          <h1>LLM 디코딩·추론 강도·LoRA(Unsloth) 다목적 Pareto 탐색</h1>
+          <p><strong>Grid · Random · NSGA-II · MOTPE · 2D Hypervolume · 95% CI · Zero Holdout Leakage</strong></p>
+        </div>
+
+        [English notebook](LLMParetoSearch_EN.ipynb) ·
+        [Chapter 1: Tabular HPO](HyperParameterInspect.ipynb) ·
+        [Agent Skill (`SKILL.md`)](skills/hpo-experiment-design/SKILL.md) ·
+        [한국어 README](README_KR.md) · [Project README](README.md)
+
+        > **정직한 범위 안내 (Honest Boundary)**
+        > - 이 노트북은 GPU나 유료 API 키 없이 모든 학습자와 CI 러너가 누수 없는 다중 시드 Pareto HPO를
+        >   동일하게 검증할 수 있도록 설계된 **결정적 CPU 오프라인 item-cohort 벤치마크**를 실행합니다.
+        > - 실제 H100 GPU에서 측정한 Unsloth LoRA → TorchAO INT4 (PTQ/QAT) → vLLM 서빙 벤치마크는
+        >   [`hyeonsangjeon/tune-shrink-serve`](https://github.com/hyeonsangjeon/tune-shrink-serve)를 참고하세요.
+        > - 라이브 GPT-5.2(Azure AI Foundry)와 로컬 Ollama에서 실측한 reasoning effort 비용·지연시간·품질 및
+        >   PTU↔PAYG 용량 산정 분석은
+        >   [`hyeonsangjeon/when-reasoning-pays-off`](https://github.com/hyeonsangjeon/when-reasoning-pays-off)를 참고하세요.
+
+        **GitHub 미리보기에는 `quick` 모드로 실행한 표와 차트가 포함되어 있습니다.**
+        직접 실행하면 현재 환경의 결과로 갱신됩니다.
+        """,
+        """
+        <div align="center">
+          <h1>LLM Decoding, Reasoning Effort &amp; LoRA (Unsloth) Multi-Objective Pareto Search</h1>
+          <p><strong>Grid · Random · NSGA-II · MOTPE · 2D Hypervolume · 95% CI · Zero Holdout Leakage</strong></p>
+        </div>
+
+        [한국어 노트북](LLMParetoSearch.ipynb) ·
+        [Chapter 1: Tabular HPO](HyperParameterInspect_EN.ipynb) ·
+        [Agent Skill (`SKILL.md`)](skills/hpo-experiment-design/SKILL.md) ·
+        [한국어 README](README_KR.md) · [Project README](README.md)
+
+        > **Honest Boundary**
+        > - This notebook runs a **deterministic CPU offline item-cohort benchmark** so every learner and CI
+        >   runner can verify zero-leakage multi-seed Pareto HPO with zero GPU or API keys.
+        > - For real hardware-measured H100 Unsloth LoRA → TorchAO INT4 (PTQ/QAT) → vLLM serving benchmarks,
+        >   see [`hyeonsangjeon/tune-shrink-serve`](https://github.com/hyeonsangjeon/tune-shrink-serve).
+        > - For live GPT-5.2 (Azure AI Foundry) and local Ollama reasoning-effort cost, latency, quality, and
+        >   PTU↔PAYG capacity measurements, see
+        >   [`hyeonsangjeon/when-reasoning-pays-off`](https://github.com/hyeonsangjeon/when-reasoning-pays-off).
+
+        **The GitHub preview includes tables and charts executed in `quick` mode.**
+        Running the notebook replaces them with results from your environment.
+        """,
+    ),
+    md(
+        """
+        ## 이 장에서 배우는 것
+
+        1. **정확도 단일 지표 대신 2차원 Pareto frontier(오차율 ↓, 1k 요청당 비용 ↓)와 2D Hypervolume**을 최적화합니다.
+        2. **숨겨진 추론 토큰(hidden reasoning tokens)**까지 과금·지연시간에 반영해 작업 유형별(`short_factual` vs `multi_step_reasoning` vs `domain_adaptation_mcqa`) ROI 차이를 확인합니다.
+        3. **학습 백엔드 효율(`hf_peft` vs `unsloth`)**과 **서빙 정밀도 트레이드오프(`bf16` vs `int4_ptq` vs `int4_qat`)**를 분리해 해석합니다.
+        4. `Grid`, `Random`, `NSGA-II`, `MOTPE`를 **동일한 평가 예산과 다중 시드 95% 신뢰구간**으로 비교합니다.
+        5. `holdout_items`를 의도적으로 변조해도 CV 탐색과 knee 선택이 바이트 단위로 동일함을 코드로 직접 증명하고,
+           에이전트 스킬([`skills/hpo-experiment-design/SKILL.md`](skills/hpo-experiment-design/SKILL.md))로 재사용합니다.
+        """,
+        """
+        ## What you will learn
+
+        1. Optimize a **2D Pareto frontier (error rate ↓, USD cost per 1k requests ↓) and 2D Hypervolume**
+           instead of chasing accuracy alone.
+        2. Account for **billed hidden reasoning tokens** across workload strata (`short_factual`,
+           `multi_step_reasoning`, and `domain_adaptation_mcqa`) to separate high-ROI reasoning from wasted spend.
+        3. Separate **training-backend efficiency (`hf_peft` vs `unsloth`)** from **serving-precision
+           trade-offs (`bf16` vs `int4_ptq` vs `int4_qat`)**.
+        4. Compare `Grid`, `Random`, `NSGA-II`, and `MOTPE` under an **equal evaluation budget with multi-seed
+           95% confidence intervals**.
+        5. Prove live in code that mutating `holdout_items` leaves CV search and knee selection byte-for-byte
+           identical, and connect the workflow to
+           [`skills/hpo-experiment-design/SKILL.md`](skills/hpo-experiment-design/SKILL.md).
+        """,
+    ),
+    code(
+        """
+        from dataclasses import replace
+        import importlib.metadata as metadata
+        from pathlib import Path
+        import platform
+
+        from IPython import get_ipython
+        from IPython.display import display
+        import matplotlib.pyplot as plt
+        import numpy as np
+        import optuna
+        import pandas as pd
+
+        from hpo_lab import (
+            BASELINE_PARAMS,
+            HV_REF_COST,
+            HV_REF_ERROR,
+            LLMCohortSplit,
+            LLMParetoConfig,
+            analyze_llm_regimes,
+            load_llm_cohort,
+            run_llm_pareto_benchmark,
+            run_llm_pareto_search,
+            split_llm_cohort,
+        )
+        from hpo_lab.plots import (
+            plot_llm_hypervolume_ci,
+            plot_llm_pareto_frontier,
+            plot_llm_workload_decomposition,
+        )
+
+        ipython = get_ipython()
+        if ipython is not None:
+            ipython.run_line_magic("matplotlib", "inline")
+
+        optuna.logging.set_verbosity(optuna.logging.WARNING)
+        plt.style.use("seaborn-v0_8-whitegrid")
+        pd.set_option("display.max_colwidth", 120)
+
+        config = LLMParetoConfig.from_env(default="quick")
+        ARTIFACT_DIR = Path("artifacts") / f"llm-pareto-{config.mode}"
+        ARTIFACT_DIR.mkdir(parents=True, exist_ok=True)
+
+        print(
+            f"mode={config.mode} | trials={config.n_trials} | "
+            f"folds={config.cv_folds} | seeds={config.seeds}"
+        )
+        print(
+            f"hv_ref=(error={HV_REF_ERROR:.1f}, cost=${HV_REF_COST:.1f}/1k) | "
+            f"artifacts={ARTIFACT_DIR}"
+        )
+        """,
+        "setup",
+    ),
+    md(
+        """
+        ## 1. 실행 모드와 동일 예산 실험 계약
+
+        | 모드 | 용도 | 기본 예산 |
+        |---|---|---|
+        | `smoke` | CI 및 빠른 점검 | 12 trials × 2 folds × 2 seeds |
+        | `quick` | 기본 학습·미리보기 | 24 trials × 3 folds × 5 seeds |
+        | `full` | 심층 다중 시드 비교 | 48 trials × 5 folds × 5 seeds |
+
+        ### 누수 없는 평가 계약 (Zero-Leakage Protocol)
+
+        - **계층적 80/20 분할:** seed마다 `workload` 비율을 보존해 `train_items`(80%)와 `holdout_items`(20%)를 분리합니다.
+        - **CV 전용 탐색 및 Knee 선택:** 모든 trial 평가, CV Pareto frontier 추출, 정규화된 Pareto knee 선택은
+          오직 `train_items` 내부의 `StratifiedKFold` CV에서만 수행합니다.
+        - **Holdout 단 1회 평가:** 탐색이 끝난 뒤 CV Pareto 후보(중복 제거)를 보지 않은 `holdout_items`에서
+          딱 한 번만 평가해 일반화 Hypervolume과 knee 지표를 기록합니다.
+        - **동일 예산 보장:** 모든 모드에서 `config.grid_size == config.n_trials`를 강제해 Grid와 연속/적응형 탐색기의
+          CV 평가 횟수를 정확히 일치시킵니다.
+        """,
+        """
+        ## 1. Execution modes and the equal-budget experiment contract
+
+        | Mode | Purpose | Default budget |
+        |---|---|---|
+        | `smoke` | CI and quick verification | 12 trials × 2 folds × 2 seeds |
+        | `quick` | Default learning & preview | 24 trials × 3 folds × 5 seeds |
+        | `full` | Deep multi-seed analysis | 48 trials × 5 folds × 5 seeds |
+
+        ### Zero-leakage evaluation protocol
+
+        - **Stratified 80/20 item split:** each seed splits `train_items` (80%) and `holdout_items` (20%)
+          while preserving the 3 workload strata.
+        - **CV-only search & knee selection:** every trial evaluation, CV Pareto frontier extraction, and
+          normalized Pareto knee choice uses `StratifiedKFold` CV on `train_items` exclusively.
+        - **Holdout touched once:** only after search finishes is each unique CV-Pareto configuration scored
+          once on unseen `holdout_items` to compute holdout hypervolume and knee metrics.
+        - **Equal evaluation budget:** every mode enforces `config.grid_size == config.n_trials` so Grid and
+          adaptive optimizers spend the exact same number of CV evaluations.
+        """,
+    ),
+    code(
+        """
+        mode_table = pd.DataFrame(
+            [
+                {
+                    "mode": mode,
+                    "n_trials": preset.n_trials,
+                    "cv_folds": preset.cv_folds,
+                    "seeds": len(preset.seeds),
+                    "grid_size": preset.grid_size,
+                    "methods": ", ".join(preset.methods),
+                }
+                for mode in ("smoke", "quick", "full")
+                for preset in [LLMParetoConfig.for_mode(mode)]
+            ]
+        )
+        display(mode_table)
+        assert config.grid_size == config.n_trials
+        print(
+            f"Verified equal-budget contract: grid_size == n_trials == {config.n_trials}"
+        )
+        """,
+    ),
+    md(
+        """
+        ## 2. Item-Level 코호트와 8-파라미터 혼합 탐색공간
+
+        코호트는 서로 다른 추론·도메인 적응 특성을 지닌 3개 작업 계층으로 균형 구성됩니다.
+
+        - `short_factual`: 짧은 사실 질의 — 과도한 추론 토큰은 품질 이득 없이 비용·지연시간만 증가시킵니다.
+        - `multi_step_reasoning`: 다단계 추론 — `reasoning_effort` 상향의 품질 수익이 가장 크게 나타납니다.
+        - `domain_adaptation_mcqa`: 도메인 적응 객관식 — 적절한 LoRA `rank`·`learning_rate`·`alpha` 조합이 핵심입니다.
+
+        ### 8-파라미터 혼합·결합 탐색공간
+
+        | 파라미터 | 도메인 / 스케일 | 주요 영향 축 |
+        |---|---|---|
+        | `backend` | `hf_peft`, `unsloth` | 정확도 동일, 학습 비용·VRAM 절감 |
+        | `lora_rank` | `4, 8, 16, 32, 64` | 도메인 적응 용량·학습 비용·VRAM |
+        | `lora_alpha_ratio` | `1.0, 2.0` (`lora_alpha = rank × ratio`) | LoRA 스케일링 안정성 |
+        | `learning_rate` | `[5e-5, 1e-3]` (log scale) | rank·quantization과 상호작용, 과적합 제어 |
+        | `quantization` | `bf16`, `int4_ptq`, `int4_qat` | 서빙 비용·지연시간·VRAM vs 정확도 트레이드오프 |
+        | `reasoning_effort` | `none`, `low`, `medium`, `high` | 숨겨진 추론 토큰 과금·지연시간 vs 다단계 추론 정확도 |
+        | `temperature` | `[0.0, 1.0]` | 디코딩 무작위성(긴 CoT에서 오차 증폭) |
+        | `top_p` | `[0.6, 1.0]` | 토큰 꼬리 확률 절단 |
+        """,
+        """
+        ## 2. Item-level cohort and 8-parameter mixed search space
+
+        The cohort balances 3 workload strata with distinct reasoning and adaptation dynamics:
+
+        - `short_factual`: concise factual lookups — extra reasoning tokens inflate cost and latency without accuracy gain.
+        - `multi_step_reasoning`: multi-hop problems — higher `reasoning_effort` yields substantial accuracy gains.
+        - `domain_adaptation_mcqa`: domain-shifted MCQA — well-matched LoRA `rank`, `learning_rate`, and `alpha` dominate quality.
+
+        ### 8-parameter mixed & coupled search space
+
+        | Parameter | Domain / scale | Primary effect |
+        |---|---|---|
+        | `backend` | `hf_peft`, `unsloth` | Accuracy parity; cuts peak VRAM & amortized training cost |
+        | `lora_rank` | `4, 8, 16, 32, 64` | Adaptation capacity, training compute, and VRAM |
+        | `lora_alpha_ratio` | `1.0, 2.0` (`lora_alpha = rank × ratio`) | Coupled LoRA scaling stability |
+        | `learning_rate` | `[5e-5, 1e-3]` (log scale) | Interacts with rank & quantization; controls overfitting |
+        | `quantization` | `bf16`, `int4_ptq`, `int4_qat` | Serving cost, latency, and VRAM vs accuracy |
+        | `reasoning_effort` | `none`, `low`, `medium`, `high` | Billed hidden tokens & latency vs reasoning accuracy |
+        | `temperature` | `[0.0, 1.0]` | Sampling variance amplified across longer CoT chains |
+        | `top_p` | `[0.6, 1.0]` | Nucleus tail truncation |
+        """,
+    ),
+    code(
+        """
+        cohort = load_llm_cohort(n_items=config.n_items)
+        preview_split = split_llm_cohort(
+            cohort,
+            seed=config.seeds[0],
+            test_size=config.test_size,
+        )
+
+        cohort_overview = pd.DataFrame(
+            {
+                "item": [
+                    "cohort",
+                    "total_items",
+                    "train_items (80%)",
+                    "holdout_items (20%)",
+                    "sha256_digest",
+                ],
+                "value": [
+                    cohort.name,
+                    len(cohort.items),
+                    len(preview_split.train_items),
+                    len(preview_split.holdout_items),
+                    cohort.digest[:16],
+                ],
+            }
+        )
+        display(cohort_overview)
+
+        stratum_summary = (
+            cohort.items.groupby("workload", as_index=False)
+            .agg(
+                items=("item_id", "count"),
+                difficulty=("difficulty", "mean"),
+                reasoning_depth=("reasoning_depth", "mean"),
+                domain_shift=("domain_shift", "mean"),
+                prompt_tokens=("prompt_tokens", "mean"),
+                base_output_tokens=("base_output_tokens", "mean"),
+            )
+            .round(3)
+        )
+        display(stratum_summary)
+        display(cohort.items.head(4))
+        print(f"Untuned Baseline params: {BASELINE_PARAMS}")
+        """,
+    ),
+    md(
+        """
+        ## 3. 동일 예산 다목적 Pareto 벤치마크 (`Grid`, `Random`, `NSGA-II`, `MOTPE` vs `Baseline`)
+
+        단일 최적점만 비교하면 저비용 영역과 고정확도 영역의 선택 폭을 놓치게 됩니다.
+        따라서 각 탐색기가 찾은 비지배 해집합(Pareto frontier)이 기준점
+        `(error = 1.0, cost = $8.0 / 1k req)`에 대해 지배하는 면적인
+        **2D Hypervolume(높을수록 우수)**을 핵심 지표로 삼고, CV에서 선택한 knee의 holdout 정확도·비용과
+        CV 평가 횟수를 함께 검증합니다.
+        """,
+        """
+        ## 3. Equal-budget multi-objective Pareto benchmark (`Grid`, `Random`, `NSGA-II`, `MOTPE` vs `Baseline`)
+
+        Comparing a single best point hides the trade-off span between low-cost and high-accuracy operating
+        points. We score each optimizer's non-dominated frontier using **2D Hypervolume (higher is better)**
+        relative to `(error = 1.0, cost = $8.0 / 1k req)`, alongside unseen holdout knee accuracy, knee cost,
+        and exact CV evaluation counts.
+        """,
+    ),
+    code(
+        """
+        result = run_llm_pareto_benchmark(config)
+        benchmark_path = result.save(ARTIFACT_DIR / "benchmark")
+        saved_files = sorted(path.name for path in benchmark_path.iterdir())
+        print(f"Saved LLM Pareto artifacts to {benchmark_path}: {saved_files}")
+        """,
+        "benchmark",
+    ),
+    code(
+        """
+        summary_columns = [
+            "method",
+            "runs",
+            "cv_hv_mean",
+            "cv_hv_ci95",
+            "holdout_hv_mean",
+            "holdout_hv_ci95",
+            "holdout_pareto_size_mean",
+            "knee_holdout_accuracy_mean",
+            "knee_holdout_accuracy_ci95",
+            "knee_holdout_cost_mean",
+            "knee_holdout_cost_ci95",
+            "knee_holdout_vram_gib_mean",
+            "cv_eval_count_mean",
+            "holdout_eval_count_mean",
+            "search_seconds_mean",
+        ]
+        display(result.summary[summary_columns].round(4))
+
+        budget_check = (
+            result.runs_frame.query("method != 'Baseline'")
+            .groupby("method", as_index=False)
+            .agg(
+                min_cv_evals=("cv_eval_count", "min"),
+                max_cv_evals=("cv_eval_count", "max"),
+                mean_holdout_evals=("holdout_eval_count", "mean"),
+            )
+        )
+        display(budget_check)
+        expected_cv_evals = config.n_trials * config.cv_folds
+        assert (budget_check["min_cv_evals"] == expected_cv_evals).all()
+        assert (budget_check["max_cv_evals"] == expected_cv_evals).all()
+        print(
+            f"Verified equal CV evaluation budget across all optimizers: "
+            f"{expected_cv_evals} CV evals/run"
+        )
+        """,
+    ),
+    md(
+        """
+        ## 4. Pareto Frontier와 다중 시드 95% 신뢰구간 시각화
+
+        아래 두 차트를 함께 읽으면 탐색기의 구조적 차이와 불확실성이 동시에 드러납니다.
+
+        1. **Pareto Frontier 차트 (`MOTPE`):** 회색 점은 CV에서 지배된 trial, 실선은 보지 않은 holdout에서
+           재평가된 Pareto frontier, 별표는 CV에서만 고른 Pareto knee의 holdout 성적, 다이아몬드는
+           untuned Baseline입니다.
+        2. **다중 시드 95% 신뢰구간 차트:** 단일 시드 리더보드는 분할 운에 크게 흔들립니다. 여러 seed에 걸친
+           Student-$t$ 95% CI와 개별 seed 산점도를 함께 확인하고, `cv_hv_mean`과 `holdout_hv_mean`의
+           일반화 격차(generalization gap)를 점검합니다.
+        """,
+        """
+        ## 4. Pareto frontier and multi-seed 95% confidence interval visualizations
+
+        Read both plots together to inspect frontier shape and cross-seed uncertainty:
+
+        1. **Pareto frontier (`MOTPE`):** gray dots are CV-dominated trials, the solid curve is the holdout
+           Pareto frontier, the star marks the CV-selected knee evaluated on unseen holdout items, and the
+           diamond marks the untuned Baseline.
+        2. **Multi-seed 95% CI hypervolume:** single-seed leaderboards fluctuate with split luck. Inspect the
+           Student-$t$ 95% CI, per-seed dots, and the CV-to-holdout generalization gap (`cv_hv_mean` vs
+           `holdout_hv_mean`).
+        """,
+    ),
+    code(
+        """
+        figure, _ = plot_llm_pareto_frontier(result, method="MOTPE")
+        figure.savefig(
+            ARTIFACT_DIR / "llm-pareto-frontier.png",
+            dpi=160,
+            bbox_inches="tight",
+        )
+        plt.show()
+        """,
+    ),
+    code(
+        """
+        figure, _ = plot_llm_hypervolume_ci(result)
+        figure.savefig(
+            ARTIFACT_DIR / "llm-hypervolume-ci.png",
+            dpi=160,
+            bbox_inches="tight",
+        )
+        plt.show()
+        """,
+    ),
+    md(
+        """
+        ## 5. CV에서 선택한 Pareto Knee의 Holdout 점검
+
+        Hypervolume 요약만 보지 않고, 각 `(method, seed)`에서 CV 기준으로 선택된 knee 설정이 보지 않은
+        holdout에서 어떤 정확도·비용·p95 지연시간·VRAM을 기록하는지 확인합니다. 또한 `cv_hypervolume`과
+        `holdout_hypervolume` 차이를 함께 비교해 CV 선택이 holdout으로 일관되게 일반화되는지 점검합니다.
+        """,
+        """
+        ## 5. Inspecting CV-selected Pareto knees on unseen holdout
+
+        Look beyond aggregate hypervolume to inspect the exact CV-selected knee configuration per
+        `(method, seed)` on unseen holdout accuracy, cost, p95 latency, and peak VRAM, alongside the
+        `cv_hypervolume` vs `holdout_hypervolume` generalization gap.
+        """,
+    ),
+    code(
+        """
+        knee_columns = [
+            "method",
+            "seed",
+            "cv_hypervolume",
+            "holdout_hypervolume",
+            "knee_cv_error",
+            "knee_holdout_accuracy",
+            "knee_holdout_cost",
+            "knee_holdout_p95_latency_ms",
+            "knee_params",
+        ]
+        knee_table = (
+            result.runs_frame[knee_columns]
+            .sort_values(["seed", "holdout_hypervolume"], ascending=[True, False])
+            .reset_index(drop=True)
+        )
+        display(knee_table.round(4))
+
+        hv_gap = (
+            result.runs_frame.assign(
+                hv_gap=lambda df: df["holdout_hypervolume"] - df["cv_hypervolume"]
+            )
+            .groupby("method", as_index=False)
+            .agg(
+                cv_hv_mean=("cv_hypervolume", "mean"),
+                holdout_hv_mean=("holdout_hypervolume", "mean"),
+                hv_gap_mean=("hv_gap", "mean"),
+                hv_gap_std=("hv_gap", "std"),
+            )
+            .sort_values("holdout_hv_mean", ascending=False)
+            .round(4)
+        )
+        display(hv_gap)
+        """,
+    ),
+    md(
+        """
+        ## 6. 레짐 분해: Reasoning Effort와 LoRA(`Unsloth`) + INT4
+
+        집계 평균 뒤의 메커니즘을 확인하기 위해 `analyze_llm_regimes()`로 두 축을 분리합니다.
+
+        - **작업 계층 × `reasoning_effort` (숨겨진 토큰 ROI):**
+          `short_factual`에서는 추론 강도를 높여도 정확도가 거의 오르지 않거나 오히려 떨어지면서 숨겨진 토큰 비용만
+          급증합니다. 반대로 `multi_step_reasoning`에서는 `low`→`medium` 구간에서 큰 정확도 향상이 나타납니다.
+          라이브 API/로컬 모델에서 실측한 동일 패턴과 PTU↔PAYG 용량 손익분기 분석은
+          [`hyeonsangjeon/when-reasoning-pays-off`](https://github.com/hyeonsangjeon/when-reasoning-pays-off)에서
+          확인할 수 있습니다.
+        - **LoRA 백엔드(`hf_peft` vs `unsloth`) × 양자화(`bf16`/`int4_ptq`/`int4_qat`):**
+          `unsloth`는 `hf_peft`와 **정확도 동등성(parity)**을 유지하면서 피크 학습 VRAM과 상각 학습 비용을 크게
+          낮춥니다. 반면 `int4_ptq`/`int4_qat`는 서빙 비용과 지연시간을 줄이는 대신 소폭의 정확도 손실이 발생하며,
+          QAT가 PTQ보다 정확도 손실을 더 잘 방어합니다. 실제 H100 Unsloth → TorchAO INT4 → vLLM 서빙 측정치는
+          [`hyeonsangjeon/tune-shrink-serve`](https://github.com/hyeonsangjeon/tune-shrink-serve)를 참고하세요.
+        """,
+        """
+        ## 6. Regime decomposition: reasoning effort and LoRA (`Unsloth`) + INT4
+
+        Use `analyze_llm_regimes()` to separate the two physical trade-offs behind the aggregate frontier:
+
+        - **Workload × `reasoning_effort` (hidden-token ROI):**
+          On `short_factual`, raising reasoning effort adds billed hidden tokens with zero or negative
+          accuracy gain. On `multi_step_reasoning`, moving from `none` to `low`/`medium` yields large
+          accuracy improvements before diminishing returns at `high`. See live GPT-5.2 and Ollama
+          measurements plus PTU↔PAYG capacity analysis in
+          [`hyeonsangjeon/when-reasoning-pays-off`](https://github.com/hyeonsangjeon/when-reasoning-pays-off).
+        - **LoRA backend (`hf_peft` vs `unsloth`) × quantization (`bf16`/`int4_ptq`/`int4_qat`):**
+          `unsloth` preserves **exact accuracy parity** with `hf_peft` while cutting peak training VRAM and
+          amortized training cost. Meanwhile `int4_ptq` and `int4_qat` shift the serving cost/latency
+          frontier downward with a small accuracy trade-off that QAT mitigates better than PTQ. See live H100
+          Unsloth → TorchAO INT4 → vLLM measurements in
+          [`hyeonsangjeon/tune-shrink-serve`](https://github.com/hyeonsangjeon/tune-shrink-serve).
+        """,
+    ),
+    code(
+        """
+        workload_df, lora_df = analyze_llm_regimes(cohort, seed=config.seeds[0])
+        display(workload_df.round(4))
+        display(lora_df.round(4))
+
+        figure, _ = plot_llm_workload_decomposition(workload_df, lora_df)
+        figure.savefig(
+            ARTIFACT_DIR / "llm-regime-decomposition.png",
+            dpi=160,
+            bbox_inches="tight",
+        )
+        plt.show()
+        """,
+    ),
+    md(
+        """
+        ## 7. Zero-Leakage 실시간 검증과 Agent Skill (`SKILL.md`)
+
+        "Holdout을 보지 않았다"는 주장은 문장이 아니라 **불변식 테스트**로 증명할 수 있습니다.
+        아래 셀은 `holdout_items`의 난이도·도메인 이동·프롬프트 토큰을 극단적으로 변조한 뒤 같은 시드로
+        `MOTPE`를 다시 실행합니다. Holdout 점수는 크게 달라지지만, **CV Hypervolume과 CV에서 선택된
+        `knee_params`는 바이트 단위로 완전히 동일**해야 합니다.
+
+        ### 재현 CLI 및 코딩 에이전트 재사용
+
+        - CLI 재현: `uv run hpo-lab llm-pareto --mode quick`
+        - 코딩 에이전트 스킬: [`skills/hpo-experiment-design/SKILL.md`](skills/hpo-experiment-design/SKILL.md)는
+          누수 차단, 동일 예산, 다중 시드 95% CI, 레이어 분리, 숨겨진 추론 토큰 과금 규칙을 재사용 가능한
+          에이전트 워크플로로 패키징합니다.
+        """,
+        """
+        ## 7. Live zero-leakage verification and Agent Skill (`SKILL.md`)
+
+        "We did not peek at holdout" should be proven by an **invariance test**, not prose. The cell below
+        severely mutates `holdout_items` (`difficulty`, `domain_shift`, and `prompt_tokens`) and re-runs
+        `MOTPE` with the same seed. Holdout metrics shift dramatically, yet **CV hypervolume and CV-selected
+        `knee_params` remain byte-for-byte identical**.
+
+        ### CLI reproduction & coding-agent skill
+
+        - CLI reproduction: `uv run hpo-lab llm-pareto --mode quick`
+        - Agent skill: [`skills/hpo-experiment-design/SKILL.md`](skills/hpo-experiment-design/SKILL.md)
+          encodes the zero-leakage, equal-budget, multi-seed 95% CI, layer-separation, and hidden-token
+          accounting rules for coding agents.
+        """,
+    ),
+    code(
+        """
+        probe_seed = config.seeds[0]
+        probe_config = replace(
+            config,
+            n_trials=min(12, config.n_trials),
+            cv_folds=min(2, config.cv_folds),
+        )
+        original_split = split_llm_cohort(
+            cohort,
+            seed=probe_seed,
+            test_size=config.test_size,
+        )
+        mutated_holdout = original_split.holdout_items.copy()
+        mutated_holdout["difficulty"] = 0.99
+        mutated_holdout["domain_shift"] = 0.99
+        mutated_holdout["prompt_tokens"] = mutated_holdout["prompt_tokens"] * 3
+        mutated_split = LLMCohortSplit(
+            train_items=original_split.train_items,
+            holdout_items=mutated_holdout,
+            seed=probe_seed,
+        )
+
+        run_clean = run_llm_pareto_search(
+            "MOTPE",
+            original_split,
+            probe_config,
+            seed=probe_seed,
+        )
+        run_mutated = run_llm_pareto_search(
+            "MOTPE",
+            mutated_split,
+            probe_config,
+            seed=probe_seed,
+        )
+
+        assert run_clean.cv_hypervolume == run_mutated.cv_hypervolume
+        assert run_clean.knee_params == run_mutated.knee_params
+        assert run_clean.holdout_hypervolume != run_mutated.holdout_hypervolume
+
+        leakage_check = pd.DataFrame(
+            [
+                {
+                    "variant": "original_holdout",
+                    "cv_hypervolume": run_clean.cv_hypervolume,
+                    "holdout_hypervolume": run_clean.holdout_hypervolume,
+                    "knee_holdout_accuracy": run_clean.knee_holdout_accuracy,
+                    "knee_holdout_cost": run_clean.knee_holdout_cost,
+                },
+                {
+                    "variant": "mutated_holdout",
+                    "cv_hypervolume": run_mutated.cv_hypervolume,
+                    "holdout_hypervolume": run_mutated.holdout_hypervolume,
+                    "knee_holdout_accuracy": run_mutated.knee_holdout_accuracy,
+                    "knee_holdout_cost": run_mutated.knee_holdout_cost,
+                },
+            ]
+        )
+        display(leakage_check.round(4))
+        print(
+            "Zero-leakage invariant verified: CV hypervolume and knee_params are "
+            "byte-for-byte identical despite mutated holdout_items."
+        )
+        """,
+        "verification",
+    ),
+    md(
+        """
+        ## 8. 실행 환경 출처 및 참고문헌
+
+        재현 가능한 벤치마크는 결과 표와 함께 Python 및 핵심 패키지 버전을 함께 기록합니다.
+        """,
+        """
+        ## 8. Environment provenance and references
+
+        Reproducible benchmarks record exact Python and core package versions alongside every published table.
+        """,
+    ),
+    code(
+        """
+        packages = [
+            "hpo-learning-lab",
+            "numpy",
+            "pandas",
+            "scikit-learn",
+            "optuna",
+            "scipy",
+            "matplotlib",
+        ]
+        environment = pd.DataFrame(
+            {
+                "component": ["Python", "platform", *packages],
+                "version": [
+                    platform.python_version(),
+                    platform.platform(),
+                    *[metadata.version(package) for package in packages],
+                ],
+            }
+        )
+        display(environment)
+        """,
+    ),
+    md(
+        """
+        ### 핵심 참고문헌 및 컴패니언 저장소
+
+        - Deb et al., *A Fast and Elitist Multiobjective Genetic Algorithm: NSGA-II* (2002)
+        - Ozaki et al., *Multiobjective Tree-Structured Parzen Estimator for Computationally Expensive Optimization Problems* (2020)
+        - Hu et al., *LoRA: Low-Rank Adaptation of Large Language Models* (2022)
+        - Akiba et al., *Optuna: A Next-generation Hyperparameter Optimization Framework* (2019)
+        - Companion Repo — H100 Unsloth LoRA → TorchAO INT4 (PTQ/QAT) → vLLM 실측:
+          [`hyeonsangjeon/tune-shrink-serve`](https://github.com/hyeonsangjeon/tune-shrink-serve)
+        - Companion Repo — 라이브 GPT-5.2 & 로컬 Ollama Reasoning Effort 비용·지연·품질·PTU↔PAYG 실측:
+          [`hyeonsangjeon/when-reasoning-pays-off`](https://github.com/hyeonsangjeon/when-reasoning-pays-off)
+
+        실행 표와 차트는 `artifacts/llm-pareto-<mode>/`에 저장됩니다.
+        """,
+        """
+        ### Essential references & companion repositories
+
+        - Deb et al., *A Fast and Elitist Multiobjective Genetic Algorithm: NSGA-II* (2002)
+        - Ozaki et al., *Multiobjective Tree-Structured Parzen Estimator for Computationally Expensive Optimization Problems* (2020)
+        - Hu et al., *LoRA: Low-Rank Adaptation of Large Language Models* (2022)
+        - Akiba et al., *Optuna: A Next-generation Hyperparameter Optimization Framework* (2019)
+        - Companion Repo — H100 Unsloth LoRA → TorchAO INT4 (PTQ/QAT) → vLLM measurements:
+          [`hyeonsangjeon/tune-shrink-serve`](https://github.com/hyeonsangjeon/tune-shrink-serve)
+        - Companion Repo — Live GPT-5.2 & local Ollama reasoning-effort cost, latency, quality & PTU↔PAYG measurements:
+          [`hyeonsangjeon/when-reasoning-pays-off`](https://github.com/hyeonsangjeon/when-reasoning-pays-off)
+
+        Tables and figures are saved under `artifacts/llm-pareto-<mode>/`.
+        """,
+    ),
+]
+
+CHAPTERS: dict[str, tuple[dict[str, Path], list[CellSpec]]] = {
+    "core": (OUTPUTS, CELLS),
+    "llm_pareto": (LLM_PARETO_OUTPUTS, LLM_PARETO_CELLS),
+}
+CHAPTER_OUTPUTS: dict[str, dict[str, Path]] = {
+    chapter: outputs for chapter, (outputs, _) in CHAPTERS.items()
+}
+
+
+def build_notebook(
+    language: str,
+    chapter: str = "core",
+) -> nbformat.NotebookNode:
+    if chapter not in CHAPTERS:
+        raise ValueError(
+            f"Unknown chapter {chapter!r}; choose one of {tuple(CHAPTERS)}."
+        )
+    if language not in {"ko", "en"}:
+        raise ValueError(
+            f"Unknown language {language!r}; choose 'ko' or 'en'."
+        )
+    _, cell_specs = CHAPTERS[chapter]
     cells = []
-    for index, spec in enumerate(CELLS):
+    for index, spec in enumerate(cell_specs):
         source = spec.ko if language == "ko" else spec.en
         if spec.kind == "markdown":
             cell = nbformat.v4.new_markdown_cell(source)
@@ -893,6 +1614,7 @@ def build_notebook(language: str) -> nbformat.NotebookNode:
                 "pygments_lexer": "ipython3",
             },
             "hpo_lab": {
+                "chapter": chapter,
                 "language": language,
                 "code_cells_synchronized": True,
                 "generated_by": "tools/build_notebooks.py",
@@ -903,8 +1625,14 @@ def build_notebook(language: str) -> nbformat.NotebookNode:
     return notebook
 
 
-def render(language: str) -> str:
-    return nbformat.writes(build_notebook(language), version=4) + "\n"
+def render(language: str, chapter: str = "core") -> str:
+    return (
+        nbformat.writes(
+            build_notebook(language, chapter=chapter),
+            version=4,
+        )
+        + "\n"
+    )
 
 
 def source_matches(
@@ -996,26 +1724,27 @@ def main() -> int:
     args = parser.parse_args()
 
     stale: list[Path] = []
-    for language, path in OUTPUTS.items():
-        expected_notebook = build_notebook(language)
-        if args.check:
-            if not path.exists():
-                stale.append(path)
-                continue
-            actual_notebook = nbformat.read(path, as_version=4)
-            if not source_matches(actual_notebook, expected_notebook):
-                stale.append(path)
-        else:
-            if path.exists():
-                preserve_execution(
-                    nbformat.read(path, as_version=4),
-                    expected_notebook,
+    for chapter, (outputs, _) in CHAPTERS.items():
+        for language, path in outputs.items():
+            expected_notebook = build_notebook(language, chapter=chapter)
+            if args.check:
+                if not path.exists():
+                    stale.append(path)
+                    continue
+                actual_notebook = nbformat.read(path, as_version=4)
+                if not source_matches(actual_notebook, expected_notebook):
+                    stale.append(path)
+            else:
+                if path.exists():
+                    preserve_execution(
+                        nbformat.read(path, as_version=4),
+                        expected_notebook,
+                    )
+                path.write_text(
+                    nbformat.writes(expected_notebook, version=4) + "\n",
+                    encoding="utf-8",
                 )
-            path.write_text(
-                nbformat.writes(expected_notebook, version=4) + "\n",
-                encoding="utf-8",
-            )
-            print(f"wrote {path.relative_to(ROOT)}")
+                print(f"wrote {path.relative_to(ROOT)}")
 
     if stale:
         names = ", ".join(str(path.relative_to(ROOT)) for path in stale)

@@ -50,6 +50,7 @@ packages = ["src/hpo_lab"]
 [tool.hatch.build.targets.sdist]
 include = [
   "/src",
+  "/skills",
   "/LICENSE",
   "/README.md",
   "/pyproject.toml",

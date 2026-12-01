@@ -1,0 +1,13 @@
+{
+  "captured_at": "2026-12-01",
+  "python": "3.11.17",
+  "platform": "macOS-27.0.1-arm64-arm-64bit",
+  "packages": {
+    "numpy": "2.4.6",
+    "pandas": "3.0.3",
+    "scikit-learn": "1.9.0",
+    "optuna": "4.9.0",
+    "scipy": "1.17.1",
+    "matplotlib": "3.11.0"
+  }
+}

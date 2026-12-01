@@ -13,6 +13,7 @@ from nbclient import NotebookClient
 import nbformat
 
 from build_notebooks import (
+    CHAPTERS,
     EXECUTION_ENV,
     EXECUTION_MODE,
     EXECUTOR_SETTINGS,
@@ -23,10 +24,18 @@ from build_notebooks import (
     source_matches,
 )
 
+MIN_EMBEDDED_CHARTS = {
+    "core": 5,
+    "llm_pareto": 3,
+}
 
-def execute_korean() -> nbformat.NotebookNode:
-    notebook = build_notebook("ko")
-    with tempfile.TemporaryDirectory(prefix="hpo-notebook-") as workdir:
+
+def execute_korean(chapter: str = "core") -> nbformat.NotebookNode:
+    notebook = build_notebook("ko", chapter=chapter)
+    with tempfile.TemporaryDirectory(
+        prefix=".hpo-notebook-",
+        dir=ROOT,
+    ) as workdir:
         previous = {
             key: os.environ.get(key)
             for key in EXECUTION_ENV
@@ -51,8 +60,9 @@ def execute_korean() -> nbformat.NotebookNode:
 def copy_execution(
     executed: nbformat.NotebookNode,
     target: nbformat.NotebookNode,
+    chapter: str = "core",
 ) -> None:
-    expected = build_notebook("ko")
+    expected = build_notebook("ko", chapter=chapter)
     executed_source = [
         (cell.cell_type, cell.get("id"), cell.source, cell.metadata)
         for cell in executed.cells
@@ -62,11 +72,13 @@ def copy_execution(
         for cell in expected.cells
     ]
     if executed_source != expected_source:
-        raise ValueError("Executed notebook source differs from the generated Korean source.")
+        raise ValueError(
+            f"Executed notebook source differs from the generated Korean source ({chapter})."
+        )
     executed_code = [cell for cell in executed.cells if cell.cell_type == "code"]
     target_code = [cell for cell in target.cells if cell.cell_type == "code"]
     if [cell.source for cell in executed_code] != [cell.source for cell in target_code]:
-        raise ValueError("Bilingual code cells are not synchronized.")
+        raise ValueError(f"Bilingual code cells are not synchronized ({chapter}).")
 
     for source_cell, target_cell in zip(executed_code, target_code):
         target_cell.execution_count = source_cell.execution_count
@@ -93,69 +105,79 @@ def output_payload(notebook: nbformat.NotebookNode) -> list[dict]:
 
 def validate_published_notebooks() -> list[str]:
     errors: list[str] = []
-    notebooks: dict[str, nbformat.NotebookNode] = {}
-    for language, path in OUTPUTS.items():
-        if not path.exists():
-            errors.append(f"{path.name} is missing")
-            continue
-        notebook = nbformat.read(path, as_version=4)
-        notebooks[language] = notebook
-        nbformat.validate(notebook)
-        expected = build_notebook(language)
-        if not source_matches(notebook, expected):
-            errors.append(f"{path.name} source is stale")
-            continue
-        execution = notebook.metadata.get("hpo_lab", {}).get("execution", {})
-        if execution.get("mode") != EXECUTION_MODE:
-            errors.append(f"{path.name} was not executed in {EXECUTION_MODE} mode")
-        if execution.get("runtime_sha256") != runtime_fingerprint(notebook):
-            errors.append(f"{path.name} outputs are stale for the current runtime")
+    for chapter, (outputs, _) in CHAPTERS.items():
+        min_charts = MIN_EMBEDDED_CHARTS.get(chapter, 1)
+        notebooks: dict[str, nbformat.NotebookNode] = {}
+        for language, path in outputs.items():
+            if not path.exists():
+                errors.append(f"{path.name} is missing")
+                continue
+            notebook = nbformat.read(path, as_version=4)
+            notebooks[language] = notebook
+            nbformat.validate(notebook)
+            expected = build_notebook(language, chapter=chapter)
+            if not source_matches(notebook, expected):
+                errors.append(f"{path.name} source is stale")
+                continue
+            execution = notebook.metadata.get("hpo_lab", {}).get("execution", {})
+            if execution.get("mode") != EXECUTION_MODE:
+                errors.append(f"{path.name} was not executed in {EXECUTION_MODE} mode")
+            if execution.get("runtime_sha256") != runtime_fingerprint(notebook):
+                errors.append(f"{path.name} outputs are stale for the current runtime")
 
-        code_cells = [cell for cell in notebook.cells if cell.cell_type == "code"]
-        counts = [cell.execution_count for cell in code_cells]
-        if counts != list(range(1, len(code_cells) + 1)):
-            errors.append(f"{path.name} does not contain a complete sequential execution")
-        if any(not cell.outputs for cell in code_cells):
-            errors.append(f"{path.name} contains code cells without published output")
-        if any(
-            output.output_type == "error"
-            for cell in code_cells
-            for output in cell.outputs
-        ):
-            errors.append(f"{path.name} contains execution errors")
-        image_count = sum(
-            "image/png" in output.get("data", {})
-            for cell in code_cells
-            for output in cell.outputs
-        )
-        if image_count < 5:
-            errors.append(f"{path.name} contains only {image_count} embedded charts")
+            code_cells = [cell for cell in notebook.cells if cell.cell_type == "code"]
+            counts = [cell.execution_count for cell in code_cells]
+            if counts != list(range(1, len(code_cells) + 1)):
+                errors.append(
+                    f"{path.name} does not contain a complete sequential execution"
+                )
+            if any(not cell.outputs for cell in code_cells):
+                errors.append(
+                    f"{path.name} contains code cells without published output"
+                )
+            if any(
+                output.output_type == "error"
+                for cell in code_cells
+                for output in cell.outputs
+            ):
+                errors.append(f"{path.name} contains execution errors")
+            image_count = sum(
+                "image/png" in output.get("data", {})
+                for cell in code_cells
+                for output in cell.outputs
+            )
+            if image_count < min_charts:
+                errors.append(
+                    f"{path.name} contains only {image_count} embedded charts "
+                    f"(expected at least {min_charts})"
+                )
 
-    if set(notebooks) == set(OUTPUTS):
-        korean_code = [
-            cell.source for cell in notebooks["ko"].cells if cell.cell_type == "code"
-        ]
-        english_code = [
-            cell.source for cell in notebooks["en"].cells if cell.cell_type == "code"
-        ]
-        if korean_code != english_code:
-            errors.append("Bilingual code cells differ")
-        if output_payload(notebooks["ko"]) != output_payload(notebooks["en"]):
-            errors.append("Bilingual outputs differ")
+        if set(notebooks) == set(outputs):
+            korean_code = [
+                cell.source for cell in notebooks["ko"].cells if cell.cell_type == "code"
+            ]
+            english_code = [
+                cell.source for cell in notebooks["en"].cells if cell.cell_type == "code"
+            ]
+            if korean_code != english_code:
+                errors.append(f"Bilingual code cells differ ({chapter})")
+            if output_payload(notebooks["ko"]) != output_payload(notebooks["en"]):
+                errors.append(f"Bilingual outputs differ ({chapter})")
     return errors
 
 
 def publish() -> None:
-    executed = execute_korean()
-    for language, path in OUTPUTS.items():
-        notebook = build_notebook(language)
-        copy_execution(executed, notebook)
-        stamp_execution(notebook)
-        path.write_text(
-            nbformat.writes(notebook, version=4) + "\n",
-            encoding="utf-8",
-        )
-        print(f"published {path.relative_to(ROOT)}")
+    for chapter, (outputs, _) in CHAPTERS.items():
+        executed = execute_korean(chapter=chapter)
+        for language, path in outputs.items():
+            notebook = build_notebook(language, chapter=chapter)
+            copy_execution(executed, notebook, chapter=chapter)
+            stamp_execution(notebook)
+            path.write_text(
+                nbformat.writes(notebook, version=4) + "\n",
+                encoding="utf-8",
+            )
+            print(f"published {path.relative_to(ROOT)}")
 
 
 def main() -> int:

@@ -14,6 +14,20 @@ NOTEBOOKS = (
     ROOT / "HyperParameterInspect.ipynb",
     ROOT / "HyperParameterInspect_EN.ipynb",
 )
+CHAPTER_NOTEBOOK_PAIRS = (
+    (
+        "core",
+        ROOT / "HyperParameterInspect.ipynb",
+        ROOT / "HyperParameterInspect_EN.ipynb",
+        5,
+    ),
+    (
+        "llm_pareto",
+        ROOT / "LLMParetoSearch.ipynb",
+        ROOT / "LLMParetoSearch_EN.ipynb",
+        3,
+    ),
+)
 SNAPSHOT_SPEC = importlib.util.spec_from_file_location(
     "render_benchmark_snapshot",
     ROOT / "tools" / "render_benchmark_snapshot.py",
@@ -49,9 +63,18 @@ def test_published_notebook_outputs_are_current() -> None:
     )
 
 
-def test_source_regeneration_preserves_current_execution() -> None:
-    existing = nbformat.read(NOTEBOOKS[0], as_version=4)
-    generated = BUILD_MODULE.build_notebook("ko")
+@pytest.mark.parametrize(
+    ("chapter", "ko_path", "_en_path", "_min_charts"),
+    CHAPTER_NOTEBOOK_PAIRS,
+)
+def test_source_regeneration_preserves_current_execution(
+    chapter: str,
+    ko_path: Path,
+    _en_path: Path,
+    _min_charts: int,
+) -> None:
+    existing = nbformat.read(ko_path, as_version=4)
+    generated = BUILD_MODULE.build_notebook("ko", chapter=chapter)
 
     BUILD_MODULE.preserve_execution(existing, generated)
 
@@ -73,8 +96,9 @@ def test_source_regeneration_preserves_current_execution() -> None:
     )
 
 
-def test_execution_fingerprint_covers_cell_metadata() -> None:
-    original = BUILD_MODULE.build_notebook("ko")
+@pytest.mark.parametrize("chapter", ("core", "llm_pareto"))
+def test_execution_fingerprint_covers_cell_metadata(chapter: str) -> None:
+    original = BUILD_MODULE.build_notebook("ko", chapter=chapter)
     changed = deepcopy(original)
     changed.cells[2].metadata["tags"] = ["skip-execution"]
 
@@ -95,8 +119,9 @@ def test_runtime_fingerprint_normalizes_line_endings(tmp_path: Path) -> None:
     ) == BUILD_MODULE.normalized_text_bytes(windows)
 
 
-def test_source_validation_rejects_markdown_attachments() -> None:
-    expected = BUILD_MODULE.build_notebook("ko")
+@pytest.mark.parametrize("chapter", ("core", "llm_pareto"))
+def test_source_validation_rejects_markdown_attachments(chapter: str) -> None:
+    expected = BUILD_MODULE.build_notebook("ko", chapter=chapter)
     attached = deepcopy(expected)
     attached.cells[0]["attachments"] = {
         "local.txt": {"text/plain": "unexpected attachment"}
@@ -126,10 +151,19 @@ def test_benchmark_snapshot_rejects_duplicate_rows_and_wrong_budgets() -> None:
         SNAPSHOT_MODULE.validate(wrong_budget, config)
 
 
-def test_bilingual_notebooks_share_code_and_published_outputs() -> None:
+@pytest.mark.parametrize(
+    ("chapter", "ko_path", "en_path", "min_charts"),
+    CHAPTER_NOTEBOOK_PAIRS,
+)
+def test_bilingual_notebooks_share_code_and_published_outputs(
+    chapter: str,
+    ko_path: Path,
+    en_path: Path,
+    min_charts: int,
+) -> None:
     korean, english = [
         nbformat.read(path, as_version=4)
-        for path in NOTEBOOKS
+        for path in (ko_path, en_path)
     ]
     for notebook in (korean, english):
         nbformat.validate(notebook)
@@ -145,6 +179,12 @@ def test_bilingual_notebooks_share_code_and_published_outputs() -> None:
             for cell in code_cells
             for output in cell.outputs
         )
+        image_count = sum(
+            "image/png" in output.get("data", {})
+            for cell in code_cells
+            for output in cell.outputs
+        )
+        assert image_count >= min_charts
 
     korean_code = [
         cell.source for cell in korean.cells if cell.cell_type == "code"
@@ -160,5 +200,7 @@ def test_bilingual_notebooks_share_code_and_published_outputs() -> None:
         cell.outputs for cell in english.cells if cell.cell_type == "code"
     ]
     assert korean_outputs == english_outputs
+    assert korean.metadata["hpo_lab"]["chapter"] == chapter
+    assert english.metadata["hpo_lab"]["chapter"] == chapter
     assert korean.metadata["hpo_lab"]["language"] == "ko"
     assert english.metadata["hpo_lab"]["language"] == "en"
