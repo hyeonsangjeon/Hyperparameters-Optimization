@@ -43,9 +43,14 @@ jobs:
           HPO_MODE: smoke
           HPO_N_JOBS: "1"
           MPLBACKEND: Agg
-        run: >-
-          jupyter nbconvert
-          --to notebook
-          --execute HyperParameterInspect.ipynb
-          --output /tmp/HyperParameterInspect.executed.ipynb
-          --ExecutePreprocessor.timeout=600
+        run: |
+          jupyter nbconvert \
+            --to notebook \
+            --execute HyperParameterInspect.ipynb \
+            --output /tmp/HyperParameterInspect.executed.ipynb \
+            --ExecutePreprocessor.timeout=600
+          jupyter nbconvert \
+            --to notebook \
+            --execute LLMParetoSearch.ipynb \
+            --output /tmp/LLMParetoSearch.executed.ipynb \
+            --ExecutePreprocessor.timeout=600
