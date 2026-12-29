@@ -1,6 +1,9 @@
 {
   "cohort": {
     "name": "LLM decoding, reasoning effort, and LoRA cohort",
+    "cohort_seed": 2026,
+    "evaluation_kind": "simulated",
+    "scoring_kind": "expected_correctness",
     "n_items": 360,
     "workloads": [
       "short_factual",
@@ -36,80 +39,74 @@
       "NSGA-II",
       "MOTPE"
     ],
+    "grid_backends": [
+      "hf_peft",
+      "unsloth"
+    ],
+    "grid_quantizations": [
+      "bf16",
+      "int4_ptq",
+      "int4_qat"
+    ],
+    "grid_reasoning_efforts": [
+      "none",
+      "low",
+      "medium",
+      "high"
+    ],
+    "grid_lora_ranks": [
+      16
+    ],
+    "grid_lora_alpha_ratios": [
+      2.0
+    ],
+    "grid_learning_rates": [
+      0.0002
+    ],
+    "grid_temperatures": [
+      0.2
+    ],
+    "grid_top_ps": [
+      0.95
+    ],
+    "n_items": 360,
     "test_size": 0.2,
     "hv_ref_error": 1.0,
     "hv_ref_cost": 8.0,
-    "parameter_bounds": {
-      "backend": [
-        "hf_peft",
-        "unsloth"
-      ],
-      "lora_rank": [
-        4,
-        8,
-        16,
-        32,
-        64
-      ],
-      "lora_alpha_ratio": [
-        1.0,
-        2.0
-      ],
-      "learning_rate": [
-        5e-05,
-        0.001
-      ],
-      "quantization": [
-        "bf16",
-        "int4_ptq",
-        "int4_qat"
-      ],
-      "reasoning_effort": [
-        "none",
-        "low",
-        "medium",
-        "high"
-      ],
-      "temperature": [
-        0.0,
-        1.0
-      ],
-      "top_p": [
-        0.6,
-        1.0
-      ]
-    },
-    "grid_space": {
-      "backend": [
-        "hf_peft",
-        "unsloth"
-      ],
-      "lora_rank": [
-        16
-      ],
-      "lora_alpha_ratio": [
-        2.0
-      ],
-      "learning_rate": [
-        0.0002
-      ],
-      "quantization": [
-        "bf16",
-        "int4_ptq",
-        "int4_qat"
-      ],
-      "reasoning_effort": [
-        "none",
-        "low",
-        "medium",
-        "high"
-      ],
-      "temperature": [
-        0.2
-      ],
-      "top_p": [
-        0.95
-      ]
-    }
-  }
+    "min_learning_rate": 5e-05,
+    "max_learning_rate": 0.001,
+    "min_temperature": 0.0,
+    "max_temperature": 1.0,
+    "min_top_p": 0.6,
+    "max_top_p": 1.0
+  },
+  "categorical_choices": {
+    "backend": [
+      "hf_peft",
+      "unsloth"
+    ],
+    "lora_rank": [
+      4,
+      8,
+      16,
+      32,
+      64
+    ],
+    "lora_alpha_ratio": [
+      1.0,
+      2.0
+    ],
+    "quantization": [
+      "bf16",
+      "int4_ptq",
+      "int4_qat"
+    ],
+    "reasoning_effort": [
+      "none",
+      "low",
+      "medium",
+      "high"
+    ]
+  },
+  "learning_rate_scale": "log"
 }

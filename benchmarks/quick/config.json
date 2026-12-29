@@ -1,21 +1,63 @@
 {
   "dataset": {
     "name": "Diabetes regression",
+    "task": "regression",
+    "scoring": "neg_mean_squared_error",
+    "metric_name": "MSE",
+    "loss_name": "MSE",
     "samples": 442,
     "features": 10,
     "model": "LightGBM",
-    "metric": "MSE"
+    "test_size": 0.2,
+    "split_digests": {
+      "17": "5cc323d5918a59b989cc9fe12b6761eeea16570394e0cd8b7a711cc16cea8b06",
+      "42": "837ef3ddac1b21d56f64f465e7b05c519f93230d6ec8b3998a67e4da92e6b450"
+    }
   },
   "experiment": {
     "mode": "quick",
-    "trials_per_method": 12,
+    "n_trials": 12,
     "cv_folds": 3,
-    "seeds": [17, 42],
+    "seeds": [
+      17,
+      42
+    ],
+    "methods": [
+      "Grid",
+      "Random",
+      "TPE",
+      "GP",
+      "CMA-ES"
+    ],
     "n_jobs": 1,
-    "parameter_bounds": {
-      "learning_rate": [0.002, 0.3],
-      "max_depth": [2, 10],
-      "n_estimators": [100, 800]
-    }
-  }
+    "timeout_seconds": 300.0,
+    "grid_learning_rates": [
+      0.002,
+      0.025,
+      0.3
+    ],
+    "grid_max_depths": [
+      2,
+      10
+    ],
+    "grid_n_estimators": [
+      100,
+      800
+    ],
+    "min_learning_rate": 0.002,
+    "max_learning_rate": 0.3,
+    "min_max_depth": 2,
+    "max_max_depth": 10,
+    "min_n_estimators": 100,
+    "max_n_estimators": 800,
+    "min_resource": 30,
+    "max_resource": 270,
+    "reduction_factor": 3,
+    "advanced_trials": 12,
+    "nested_outer_folds": 3,
+    "nested_inner_folds": 3,
+    "nested_trials": 6,
+    "n_estimators_step": 10
+  },
+  "learning_rate_scale": "log"
 }

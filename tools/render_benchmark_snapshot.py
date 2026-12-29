@@ -1,558 +1,541 @@
 #!/usr/bin/env python
-"""Render tracked tabular and LLM Pareto benchmarks and the headline chart."""
+"""Check, render, or publish the two quick benchmarks without running a search."""
 
 from __future__ import annotations
 
 import argparse
 import csv
 from decimal import Decimal, InvalidOperation
+import hashlib
 import json
 import math
-import os
 from pathlib import Path
+import shutil
 from statistics import mean, stdev
-import sys
+from tempfile import TemporaryDirectory
 
+import numpy as np
+import pandas as pd
 from scipy.stats import t
 
+from hpo_lab import (
+    ExperimentConfig,
+    LLMParetoConfig,
+    LLMParetoRun,
+    compute_hypervolume_2d,
+    load_dataset,
+    load_llm_cohort,
+    pareto_mask_2d,
+    select_pareto_knee,
+    split_dataset,
+)
+from hpo_lab.data import DEFAULT_TEST_SIZE
+from hpo_lab.llm_pareto import CATEGORICAL_CHOICES, PARAM_KEYS
+
 ROOT = Path(__file__).resolve().parents[1]
-RUNS_PATH = ROOT / "benchmarks" / "quick" / "runs.csv"
-CONFIG_PATH = ROOT / "benchmarks" / "quick" / "config.json"
-ENVIRONMENT_PATH = ROOT / "benchmarks" / "quick" / "environment.json"
-START = "<!-- benchmark-snapshot:start -->"
-END = "<!-- benchmark-snapshot:end -->"
-
-LLM_RUNS_PATH = ROOT / "benchmarks" / "llm_pareto" / "runs.csv"
-LLM_PARETO_PATH = ROOT / "benchmarks" / "llm_pareto" / "pareto.csv"
-LLM_CONFIG_PATH = ROOT / "benchmarks" / "llm_pareto" / "config.json"
-LLM_ENVIRONMENT_PATH = ROOT / "benchmarks" / "llm_pareto" / "environment.json"
-LLM_START = "<!-- llm-pareto-snapshot:start -->"
-LLM_END = "<!-- llm-pareto-snapshot:end -->"
-
+TRACKED = ROOT / "benchmarks"
 HEADLINE_CHART_PATH = ROOT / "pic" / "headline_pareto_benchmark.png"
 PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
 MAX_HEADLINE_CHART_BYTES = 250_000
-
-TUNE_SHRINK_SERVE_URL = "https://github.com/hyeonsangjeon/tune-shrink-serve"
-WHEN_REASONING_URL = "https://github.com/hyeonsangjeon/when-reasoning-pays-off"
-
-GUIDANCE = {
-    "en": {
-        "Grid": "Small discrete spaces; transparent baseline",
-        "TPE": "Mixed and conditional spaces",
-        "GP": "Low-dimensional, expensive objectives",
-        "CMA-ES": "Continuous parameters with interactions",
-        "Random": "Space scouting and a strong baseline",
-        "Baseline": "Untuned reference",
-    },
-    "ko": {
-        "Grid": "작은 이산 공간과 투명한 기준선",
-        "TPE": "혼합형·조건부 탐색공간",
-        "GP": "저차원·고비용 목적함수",
-        "CMA-ES": "상호작용하는 연속형 파라미터",
-        "Random": "탐색 범위 점검과 강한 기준선",
-        "Baseline": "튜닝하지 않은 참조점",
-    },
+COMMON_FILES = ("config.json", "environment.json", "runs.csv", "summary.csv")
+PUBLIC_FILES = {
+    "quick": (*COMMON_FILES, "history.csv"),
+    "llm_pareto": (*COMMON_FILES, "trials.csv", "pareto.csv"),
 }
-
-LLM_GUIDANCE = {
-    "en": {
-        "Grid": "Compact categorical sweeps when grid_size == n_trials",
-        "MOTPE": "Mixed discrete/continuous multi-objective spaces",
-        "Random": "Parallelizable multi-objective scouting baseline",
-        "NSGA-II": "Population-based Pareto search at larger budgets",
-        "Baseline": "Untuned HF PEFT bf16 default (no reasoning)",
-    },
-    "ko": {
-        "Grid": "grid_size == n_trials인 소규모 범주형 탐색",
-        "MOTPE": "혼합 이산·연속 다목적 탐색공간",
-        "Random": "병렬화가 쉬운 다목적 탐색 기준선",
-        "NSGA-II": "충분한 예산에서의 집단 기반 Pareto 탐색",
-        "Baseline": "튜닝 없는 HF PEFT bf16 기본값(추론 없음)",
-    },
-}
-
-_LLM_NUMERIC_COLUMNS = (
-    "cv_hypervolume",
-    "holdout_hypervolume",
-    "knee_holdout_accuracy",
-    "knee_holdout_error",
-    "knee_holdout_cost",
-    "knee_holdout_vram_gib",
-    "holdout_pareto_size",
-    "search_seconds",
-)
+Rows = list[dict[str, str]]
+Snapshot = tuple[Rows, dict, dict]
 
 
-def load_snapshot() -> tuple[list[dict[str, str]], dict, dict]:
-    with RUNS_PATH.open(newline="", encoding="utf-8") as handle:
+def _load_run(folder: Path) -> Snapshot:
+    with (folder / "runs.csv").open(newline="", encoding="utf-8") as handle:
         rows = list(csv.DictReader(handle))
-    config = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
-    environment = json.loads(ENVIRONMENT_PATH.read_text(encoding="utf-8"))
-    validate(rows, config)
+    config = json.loads((folder / "config.json").read_text(encoding="utf-8"))
+    if config["learning_rate_scale"] != "log":
+        raise ValueError(f"{folder.name}: the quick search uses a log learning rate scale")
+    environment = json.loads((folder / "environment.json").read_text(encoding="utf-8"))
+    for key in ("captured_at", "python", "platform", "packages", "source_sha256", "lockfile_sha256"):
+        if not environment.get(key):
+            raise ValueError(f"{folder.name}/environment.json: missing {key}")
     return rows, config, environment
 
 
-def validate(rows: list[dict[str, str]], config: dict) -> None:
-    seeds = set(config["experiment"]["seeds"])
-    grouped = group_by_method(rows)
-    methods = {"Baseline", "Grid", "Random", "TPE", "GP", "CMA-ES"}
-    if set(grouped) != methods:
-        raise ValueError("Benchmark snapshot has an unexpected method set.")
-    expected_pairs = {(method, seed) for method in methods for seed in seeds}
-    actual_pairs = [(row["method"], int(row["seed"])) for row in rows]
-    if len(actual_pairs) != len(set(actual_pairs)):
+def load_snapshot(root: Path = TRACKED) -> Snapshot:
+    snapshot = _load_run(root / "quick")
+    validate(snapshot[0], snapshot[1])
+    return snapshot
+
+
+def load_llm_snapshot(root: Path = TRACKED) -> Snapshot:
+    snapshot = _load_run(root / "llm_pareto")
+    validate_llm_snapshot(snapshot[0], snapshot[1])
+    return snapshot
+
+
+def _validate_runs(
+    rows: Rows,
+    experiment: dict,
+    preset: ExperimentConfig | LLMParetoConfig,
+    kind: str,
+    columns: tuple[str, ...],
+) -> None:
+    expected = json.loads(json.dumps(preset.as_dict()))
+    for key, value in expected.items():
+        if experiment.get(key) != value:
+            raise ValueError(f"{kind}: expected the complete quick preset, different {key}")
+    expected_pairs = {
+        (method, seed) for method in ("Baseline", *preset.methods) for seed in preset.seeds
+    }
+    pairs = [(row["method"], int(row["seed"])) for row in rows]
+    if len(pairs) != len(set(pairs)):
         raise ValueError("Each method/seed pair must occur exactly once.")
-    if set(actual_pairs) != expected_pairs:
+    if set(pairs) != expected_pairs:
         raise ValueError("Every method must contain each configured seed exactly once.")
 
-    experiment = config["experiment"]
-    optimizer_fits = (
-        experiment["trials_per_method"] * experiment["cv_folds"] + 1
-    )
-    baseline_fits = experiment["cv_folds"] + 1
     for row in rows:
-        expected_fits = baseline_fits if row["method"] == "Baseline" else optimizer_fits
+        label = f"{row['method']} seed {row['seed']}"
+        if row.get("evaluation_kind") != kind:
+            raise ValueError(f"{label} must be marked {kind}")
+        trials = 1 if row["method"] == "Baseline" else preset.n_trials
+        count = trials * preset.cv_folds
+        if kind == "measured":
+            field, unit = "fit_count", "fits"
+            count += 1
+        else:
+            field, unit = "cv_eval_count", "CV evals"
+            if int(row["n_trials"]) != trials:
+                raise ValueError(f"{label} must report {trials} trials")
         try:
-            actual_fits = Decimal(row["fit_count"])
-        except InvalidOperation as error:
-            raise ValueError("Fit counts must be numeric.") from error
-        if actual_fits != expected_fits:
-            raise ValueError(
-                f"{row['method']} seed {row['seed']} must report "
-                f"{expected_fits} fits."
+            actual_count = Decimal(row[field])
+        except (InvalidOperation, KeyError, TypeError) as error:
+            raise ValueError(f"{label} {field} must be numeric.") from error
+        if actual_count != count:
+            raise ValueError(f"{label} must report {count} {unit}.")
+        for col in ("search_seconds", *columns):
+            try:
+                value = float(row[col])
+            except (KeyError, TypeError, ValueError) as error:
+                raise ValueError(f"{label} {col} must be numeric.") from error
+            if not math.isfinite(value) or value < 0:
+                raise ValueError(f"{label} {col} must be finite and nonnegative.")
+
+
+def validate(rows: Rows, config: dict) -> None:
+    dataset = config["dataset"]
+    preset = ExperimentConfig.for_mode("quick")
+    diabetes = load_dataset()
+    if (
+        dataset["name"] != diabetes.name
+        or dataset["scoring"] != diabetes.scoring
+        or dataset["metric_name"] != diabetes.metric_name
+        or dataset["model"] != "LightGBM"
+        or (dataset["samples"], dataset["features"]) != diabetes.X.shape
+        or dataset["test_size"] != DEFAULT_TEST_SIZE
+        or dataset["split_digests"] != {
+            str(seed): split_dataset(diabetes, seed=seed).digest() for seed in preset.seeds
+        }
+    ):
+        raise ValueError("The tabular snapshot requires the default Diabetes split, MSE and LightGBM.")
+    _validate_runs(
+        rows, config["experiment"], preset, "measured",
+        ("best_cv_loss", "best_cv_std", "holdout_loss", "holdout_metric", "requested_trees_cv"),
+    )
+    for row in rows:
+        if float(row["holdout_metric"]) != float(row["holdout_loss"]):
+            raise ValueError("Holdout MSE must equal the recorded loss.")
+        if row["method"] == "Baseline" and not float(row["holdout_loss"]):
+            raise ValueError("A zero baseline cannot be used for relative improvement.")
+
+
+def validate_llm_snapshot(rows: Rows, config: dict) -> None:
+    _validate_runs(
+        rows, config["experiment"], LLMParetoConfig.for_mode("quick"), "simulated",
+        (
+            "cv_hypervolume", "holdout_hypervolume", "knee_holdout_accuracy",
+            "knee_holdout_error", "knee_holdout_cost", "knee_holdout_vram_gib",
+            "holdout_pareto_size", "knee_holdout_p95_latency_ms",
+        ),
+    )
+    cohort = config["cohort"]
+    reference = load_llm_cohort()
+    if config["categorical_choices"] != {k: list(v) for k, v in CATEGORICAL_CHOICES.items()}:
+        raise ValueError("The simulator's categorical search space has changed.")
+    if (
+        cohort["evaluation_kind"] != "simulated"
+        or cohort["n_items"] != config["experiment"]["n_items"]
+        or cohort["cohort_seed"] != reference.cohort_seed
+        or cohort["digest"] != reference.digest
+    ):
+        raise ValueError("The synthetic cohort differs from the quick example.")
+    for row in rows:
+        if row["knee_rule"] != LLMParetoRun.knee_rule:
+            raise ValueError("The recorded knee rule differs from the simulator.")
+        if not math.isclose(float(row["knee_holdout_accuracy"]) + float(row["knee_holdout_error"]), 1):
+            raise ValueError("Simulated accuracy and error must sum to one.")
+        if not 1 <= int(row["holdout_pareto_size"]) <= int(row["holdout_eval_count"]):
+            raise ValueError("Invalid number of holdout Pareto candidates.")
+
+
+def _table(path: Path, kind: str) -> pd.DataFrame:
+    frame = pd.read_csv(path, float_precision="round_trip")
+    if frame.empty or not frame["evaluation_kind"].eq(kind).all():
+        raise ValueError(f"{path}: expected {kind} results")
+    numeric = frame.select_dtypes("number").drop(columns=["optuna_trial_id"], errors="ignore")
+    if not np.isfinite(numeric.to_numpy()).all():
+        raise ValueError(f"{path}: non-finite value")
+    return frame
+
+
+def _check_selection(trials: pd.DataFrame, run: dict[str, str], experiment: dict) -> None:
+    label = f"{run['method']} seed {run['seed']}"
+    if sorted(trials["trial"]) != list(range(1, experiment["n_trials"] + 1)):
+        raise ValueError(f"{label}: incomplete or duplicate trials")
+    if run["evaluation_kind"] == "measured":
+        best = trials.loc[trials["cv_loss"].idxmin()]
+        if trials["cv_loss"].lt(0).any() or not math.isclose(
+            best["cv_loss"], float(run["best_cv_loss"])
+        ):
+            raise ValueError(f"{label}: best CV loss does not match history")
+        tree_count = (trials["n_estimators"] * trials["fit_count"]).sum()
+        if not trials["fit_count"].eq(experiment["cv_folds"]).all() or tree_count != int(
+            run["requested_trees_cv"]
+        ):
+            raise ValueError(f"{label}: inconsistent fits or requested tree count")
+        params = json.loads(run["best_params"])
+        keys = ("learning_rate", "max_depth", "n_estimators")
+    else:
+        mask = pareto_mask_2d(
+            trials["cv_error_rate"].to_numpy(), trials["cv_cost_per_1k_usd"].to_numpy()
+        )
+        front = trials.loc[mask].sort_values(["cv_error_rate", "cv_cost_per_1k_usd"])
+        if not np.array_equal(mask, trials["is_cv_pareto"]) or not (
+            len(front) == int(run["cv_pareto_size"]) == int(run["holdout_eval_count"])
+        ):
+            raise ValueError(f"{label}: inconsistent CV frontier or holdout count")
+        pos = select_pareto_knee(front, error_col="cv_error_rate", cost_col="cv_cost_per_1k_usd")
+        best = front.iloc[pos]
+        if int(run["knee_trial"]) != best["trial"] or not trials["is_knee"].equals(
+            trials["trial"].eq(best["trial"])
+        ):
+            raise ValueError(f"{label}: knee does not match CV selection")
+        params = json.loads(run["knee_params"])
+        keys = PARAM_KEYS
+    if set(params) != set(keys):
+        raise ValueError(f"{label}: incomplete or unknown selected parameters")
+    for name, value in params.items():
+        same = best[name] == value if isinstance(value, str) else math.isclose(best[name], value)
+        if not same:
+            raise ValueError(f"{label}: selected {name} does not match the recorded trial")
+
+
+def _check_tables(folder: Path, rows: Rows, config: dict) -> pd.DataFrame:
+    kind = rows[0]["evaluation_kind"]
+    simulated = kind == "simulated"
+    trials = _table(folder / ("trials.csv" if simulated else "history.csv"), kind)
+    summary = _table(folder / "summary.csv", kind).set_index("method")
+    experiment = config["experiment"]
+    methods = experiment["methods"]
+    if not summary.index.is_unique or set(summary.index) != {"Baseline", *methods}:
+        raise ValueError(f"{folder}: unexpected methods in summary")
+    if len(trials) != len(methods) * len(experiment["seeds"]) * experiment["n_trials"]:
+        raise ValueError(f"{folder}: unexpected trial count")
+    if simulated:
+        pareto = _table(folder / "pareto.csv", kind)
+        if (
+            len(pareto) != sum(int(r["holdout_pareto_size"]) for r in rows)
+            or not pareto["is_holdout_pareto"].all()
+            or not np.allclose(pareto["holdout_accuracy"] + pareto["holdout_error_rate"], 1)
+        ):
+            raise ValueError("Inconsistent holdout Pareto points")
+    for row in rows:
+        method, seed = row["method"], int(row["seed"])
+        if method != "Baseline":
+            group = trials.loc[(trials["method"] == method) & (trials["seed"] == seed)]
+            _check_selection(group, row, experiment)
+        if simulated:
+            points = pareto.loc[(pareto["method"] == method) & (pareto["seed"] == seed)]
+            hv = compute_hypervolume_2d(
+                points["holdout_error_rate"].to_numpy(), points["holdout_cost_per_1k_usd"].to_numpy(),
+                ref_error=experiment["hv_ref_error"], ref_cost=experiment["hv_ref_cost"],
             )
+            if len(points) != int(row["holdout_pareto_size"]) or not math.isclose(
+                hv, float(row["holdout_hypervolume"])
+            ):
+                raise ValueError(f"{method} seed {seed}: inconsistent holdout frontier")
+    col, avg = (
+        ("holdout_hypervolume", "holdout_hv_mean") if simulated
+        else ("holdout_loss", "holdout_loss_mean")
+    )
+    for method, group in group_by_method(rows).items():
+        if not math.isclose(summary.loc[method, avg], mean(float(r[col]) for r in group)):
+            raise ValueError(f"{method}: {avg} does not match runs.csv")
+    return trials
 
 
-def group_by_method(rows: list[dict[str, str]]) -> dict[str, list[dict[str, str]]]:
-    grouped: dict[str, list[dict[str, str]]] = {}
+def group_by_method(rows: Rows) -> dict[str, Rows]:
+    grouped: dict[str, Rows] = {}
     for row in rows:
         grouped.setdefault(row["method"], []).append(row)
     return grouped
 
 
-def metrics(rows: list[dict[str, str]]) -> list[dict[str, object]]:
-    grouped = group_by_method(rows)
-    baseline = {
-        int(row["seed"]): float(row["holdout_loss"])
-        for row in grouped["Baseline"]
-    }
-    output = []
-    for method, method_rows in grouped.items():
-        losses = [float(row["holdout_loss"]) for row in method_rows]
-        improvements = (
-            []
-            if method == "Baseline"
-            else [
-                (baseline[int(row["seed"])] - float(row["holdout_loss"]))
-                / baseline[int(row["seed"])]
-                * 100
-                for row in method_rows
-            ]
-        )
-        output.append(
-            {
-                "method": method,
-                "mean_loss": mean(losses),
-                "min_loss": min(losses),
-                "max_loss": max(losses),
-                "improvement": mean(improvements) if improvements else None,
-                "seconds": mean(float(row["search_seconds"]) for row in method_rows),
-                "fits": int(mean(float(row["fit_count"]) for row in method_rows)),
-            }
-        )
-    return sorted(output, key=lambda row: (row["method"] == "Baseline", row["mean_loss"]))
+def _source(folder: str, env: dict) -> str:
+    files = " / ".join(f"[{name}](benchmarks/{folder}/{name})" for name in PUBLIC_FILES[folder])
+    commit = env.get("source_commit")
+    version = f"`{env['source_sha256'][:12]}`"
+    if commit and not env.get("source_dirty"):
+        version = f"[`{commit[:7]}`](https://github.com/hyeonsangjeon/Hyperparameters-Optimization/commit/{commit})"
+    return f"{files}<br>\nPython {env['python']} / {env['captured_at'][:10]} UTC / `hpo_lab` {version}"
 
 
-def render(language: str, rows: list[dict[str, str]], config: dict, environment: dict) -> str:
-    values = metrics(rows)
-    experiment = config["experiment"]
-    dataset = config["dataset"]
-    seeds = ", ".join(str(seed) for seed in experiment["seeds"])
-    python = environment["python"]
-    commit = environment["source_commit"]
-    commit_link = (
-        "https://github.com/hyeonsangjeon/Hyperparameters-Optimization/commit/"
-        f"{commit}"
-    )
+def render_intro(language: str, history: pd.DataFrame, rows: Rows) -> str:
+    grid = history.loc[(history["method"] == "Grid") & (history["seed"] == 42)]
+    subset = grid.loc[(grid["max_depth"] == 2) & (grid["n_estimators"] == 100)]
+    rates = sorted(ExperimentConfig.for_mode("quick").grid_learning_rates)
+    if sorted(subset["learning_rate"]) != rates:
+        raise ValueError("The first exercise requires one Grid trial per learning rate.")
+    scores = " | ".join(f"{v:,.1f}" for v in subset.sort_values("learning_rate")["cv_loss"])
+    winner = next(r for r in rows if r["method"] == "Grid" and r["seed"] == "42")
+    best = json.loads(winner["best_params"])
+    holdout = float(winner["holdout_loss"])
+    rate = subset.loc[subset["cv_loss"].idxmin(), "learning_rate"]
     if language == "ko":
-        heading = "## ⚡ 재현 가능한 벤치마크 스냅샷"
-        setup = (
-            f"**{dataset['name']} · {dataset['samples']}개 샘플 · {dataset['features']}개 특성 · "
-            f"{dataset['model']} · 방법당 {experiment['trials_per_method']} trials · "
-            f"{experiment['cv_folds']}-fold CV · seeds {seeds}**"
-        )
-        headers = (
-            "| 방법 | Holdout MSE ↓ | 관측 범위 | Baseline 대비 개선 ↑ | "
-            "탐색시간 ↓ | Fit 수 | 적합한 상황 |\n"
-            "|---|---:|---:|---:|---:|---:|---|"
-        )
-        note = (
-            "> **해석:** 이것은 보편적 순위표가 아니라 동일 예산에서 얻은 재현 가능한 "
-            "스냅샷입니다. 두 seed만 사용했으므로 평균과 관측 범위를 함께 보세요. "
-            "탐색시간은 하드웨어와 병렬 설정에 따라 달라집니다."
-        )
-        source = (
-            f"원본: [`runs.csv`](benchmarks/quick/runs.csv) · "
-            f"[설정](benchmarks/quick/config.json) · "
-            f"[환경](benchmarks/quick/environment.json) (Python {python})<br>\n"
-            f"기준 커밋: [`{commit[:7]}`]({commit_link}) · "
-            "재현: `uv run hpo-lab benchmark --mode quick`"
+        headers = "학습률", "검증 MSE ↓", "선택과 최종 점수 보기"
+        answer = (
+            f"세 값 중 `{rate:g}`의 오차가 가장 작습니다. 전체 {len(grid)}개 후보에서도 "
+            f"검증 점수로 고른 설정은 학습률 {best['learning_rate']}, 깊이 {best['max_depth']}, "
+            f"트리 {best['n_estimators']}개입니다. 이 설정으로 다시 학습한 모델의 홀드아웃 MSE는 "
+            f"**{holdout:,.1f}**입니다."
         )
     else:
-        heading = "## ⚡ Reproducible benchmark snapshot"
-        setup = (
-            f"**{dataset['name']} · {dataset['samples']} samples · {dataset['features']} features · "
-            f"{dataset['model']} · {experiment['trials_per_method']} trials/method · "
-            f"{experiment['cv_folds']}-fold CV · seeds {seeds}**"
+        headers = "Learning rate", "CV MSE ↓", "Reveal the choice and final score"
+        answer = (
+            f"Of these three, `{rate:g}` has the lowest error. Across all {len(grid)} candidates, "
+            f"CV selected a learning rate of {best['learning_rate']}, depth {best['max_depth']} "
+            f"and {best['n_estimators']} trees. After refitting, the holdout MSE was **{holdout:,.1f}**."
         )
-        headers = (
-            "| Method | Holdout MSE ↓ | Observed range | Improvement vs baseline ↑ | "
-            "Search time ↓ | Fits | Good fit |\n"
-            "|---|---:|---:|---:|---:|---:|---|"
-        )
-        note = (
-            "> **Interpretation:** This is a reproducible equal-budget snapshot, not a "
-            "universal leaderboard. With only two seeds, read the mean together with the "
-            "observed range. Search time varies by hardware and parallel settings."
-        )
-        source = (
-            f"Source: [`runs.csv`](benchmarks/quick/runs.csv) · "
-            f"[config](benchmarks/quick/config.json) · "
-            f"[environment](benchmarks/quick/environment.json) (Python {python})<br>\n"
-            f"Source commit: [`{commit[:7]}`]({commit_link}) · "
-            "Reproduce: `uv run hpo-lab benchmark --mode quick`"
-        )
-
-    table_rows = []
-    for row in values:
-        improvement = "—" if row["improvement"] is None else f"+{row['improvement']:.1f}%"
-        table_rows.append(
-            f"| **{row['method']}** | {row['mean_loss']:.1f} | "
-            f"{row['min_loss']:.1f}–{row['max_loss']:.1f} | {improvement} | "
-            f"{row['seconds']:.2f}s | {row['fits']} | {GUIDANCE[language][row['method']]} |"
-        )
-    return "\n\n".join(
-        [heading, setup, headers + "\n" + "\n".join(table_rows), note, source]
+    return (
+        f"| {headers[0]} | {' | '.join(map(str, rates))} |\n"
+        f"|---|{'---:|' * len(rates)}\n| {headers[1]} | {scores} |\n\n"
+        f"<details><summary>{headers[2]}</summary>\n\n{answer}\n\n</details>"
     )
 
 
-def _ci95(values: list[float]) -> float:
-    if len(values) < 2:
-        return float("nan")
-    critical = float(t.ppf(0.975, df=len(values) - 1))
-    return critical * stdev(values) / math.sqrt(len(values))
-
-
-def _format_mean_ci(mean_value: float, ci_value: float, digits: int) -> str:
-    if math.isfinite(ci_value):
-        return f"{mean_value:.{digits}f} ± {ci_value:.{digits}f}"
-    return f"{mean_value:.{digits}f}"
-
-
-def load_llm_snapshot() -> tuple[list[dict[str, str]], dict, dict]:
-    with LLM_RUNS_PATH.open(newline="", encoding="utf-8") as handle:
-        rows = list(csv.DictReader(handle))
-    config = json.loads(LLM_CONFIG_PATH.read_text(encoding="utf-8"))
-    environment = json.loads(LLM_ENVIRONMENT_PATH.read_text(encoding="utf-8"))
-    validate_llm_snapshot(rows, config)
-    return rows, config, environment
-
-
-def validate_llm_snapshot(rows: list[dict[str, str]], config: dict) -> None:
-    experiment = config["experiment"]
-    seeds = set(experiment["seeds"])
+def render(language: str, rows: Rows, config: dict, environment: dict) -> str:
     grouped = group_by_method(rows)
-    expected_methods = {"Baseline", "Grid", "Random", "NSGA-II", "MOTPE"}
-    configured_methods = {"Baseline", *experiment["methods"]}
-    if configured_methods != expected_methods or set(grouped) != expected_methods:
-        raise ValueError("LLM Pareto snapshot has an unexpected method set.")
-
-    expected_pairs = {
-        (method, seed) for method in expected_methods for seed in seeds
-    }
-    actual_pairs = [(row["method"], int(row["seed"])) for row in rows]
-    if len(actual_pairs) != len(set(actual_pairs)):
-        raise ValueError("Each method/seed pair must occur exactly once.")
-    if set(actual_pairs) != expected_pairs:
-        raise ValueError(
-            "Every method must contain each configured seed exactly once."
-        )
-
-    baseline_evals = experiment["cv_folds"]
-    optimizer_evals = experiment["n_trials"] * experiment["cv_folds"]
-    for row in rows:
-        expected_evals = (
-            baseline_evals if row["method"] == "Baseline" else optimizer_evals
-        )
-        try:
-            actual_evals = Decimal(row["cv_eval_count"])
-        except (InvalidOperation, KeyError) as error:
-            raise ValueError("CV eval counts must be numeric.") from error
-        if actual_evals != expected_evals:
-            raise ValueError(
-                f"{row['method']} seed {row['seed']} must report "
-                f"{expected_evals} CV evals."
-            )
-        for col in _LLM_NUMERIC_COLUMNS:
-            try:
-                value = float(row[col])
-            except (KeyError, TypeError, ValueError) as error:
-                raise ValueError(
-                    f"{row['method']} seed {row['seed']} column {col!r} "
-                    "must be numeric."
-                ) from error
-            if not math.isfinite(value):
-                raise ValueError(
-                    f"{row['method']} seed {row['seed']} column {col!r} "
-                    "must be finite."
-                )
-
-
-def llm_metrics(rows: list[dict[str, str]]) -> list[dict[str, object]]:
-    grouped = group_by_method(rows)
-    output = []
-    for method, method_rows in grouped.items():
-        hvs = [float(row["holdout_hypervolume"]) for row in method_rows]
-        accs = [
-            float(row["knee_holdout_accuracy"]) * 100.0 for row in method_rows
-        ]
-        costs = [float(row["knee_holdout_cost"]) for row in method_rows]
-        output.append(
-            {
-                "method": method,
-                "hv_mean": mean(hvs),
-                "hv_ci95": _ci95(hvs),
-                "acc_mean": mean(accs),
-                "acc_ci95": _ci95(accs),
-                "cost_mean": mean(costs),
-                "cost_ci95": _ci95(costs),
-                "cv_evals": int(
-                    mean(float(row["cv_eval_count"]) for row in method_rows)
-                ),
-            }
-        )
-    return sorted(
-        output,
-        key=lambda row: (row["method"] == "Baseline", -row["hv_mean"]),
-    )
-
-
-def render_llm_pareto(
-    language: str,
-    rows: list[dict[str, str]],
-    config: dict,
-    environment: dict,
-) -> str:
-    values = llm_metrics(rows)
-    cohort = config["cohort"]
-    experiment = config["experiment"]
-    seeds = ", ".join(str(seed) for seed in experiment["seeds"])
-    n_seeds = len(experiment["seeds"])
-    n_workloads = len(cohort["workloads"])
-    python = environment["python"]
-    hv_ref_error = experiment["hv_ref_error"]
-    hv_ref_cost = experiment["hv_ref_cost"]
-
+    base = {r["seed"]: float(r["holdout_loss"]) for r in grouped["Baseline"]}
+    exp, data = config["experiment"], config["dataset"]
+    seeds = ", ".join(map(str, exp["seeds"]))
     if language == "ko":
-        heading = "## 🎯 재현 가능한 LLM Pareto 벤치마크 스냅샷"
         setup = (
-            f"**{cohort['name']} · {cohort['n_items']}개 문항 ({n_workloads}개 워크로드) · "
-            f"방법당 {experiment['n_trials']} trials · {experiment['cv_folds']}-fold CV · "
-            f"{n_seeds}개 seeds ({seeds})**"
+            f"Diabetes 회귀 {data['samples']}건, 특성 {data['features']}개. "
+            f"시드 {seeds}에서 탐색기마다 후보 {exp['n_trials']}개를 {exp['cv_folds']}분할로 평가했습니다."
         )
-        headers = (
-            "| 방법 | Holdout HV ↑ (평균 ± 95% CI) | Knee 정확도 ↑ (평균 ± 95% CI) | "
-            "Knee 비용/1k ↓ (평균 ± 95% CI) | CV 평가 수 | 적합한 상황 |\n"
-            "|---|---:|---:|---:|---:|---|"
-        )
-        note = (
-            "> **해석:** 이 표는 GPU 없는 CI에서도 100% 재현 가능하도록 설계된 "
-            "**결정적 CPU 오프라인 문항 코호트 벤치마크** 결과입니다. "
-            "모든 Pareto 프런티어와 Knee는 CV에서만 선택한 뒤 미사용 holdout에서 단 한 번 "
-            f"평가합니다(`HV ref = ({hv_ref_error:.1f}, ${hv_ref_cost:.1f})`). "
-            "`Grid`는 연속 변수를 합리적 기본값에 고정해 24개 범주 조합을 모두 탐색하고, "
-            "적응형 탐색기는 8차원 전체 공간을 탐색하므로 평균과 95% 신뢰구간을 함께 읽으세요. "
-            "실제 GPU·API 실측치는 "
-            f"[`tune-shrink-serve`]({TUNE_SHRINK_SERVE_URL}) (H100 Unsloth LoRA → TorchAO INT4 → vLLM)와 "
-            f"[`when-reasoning-pays-off`]({WHEN_REASONING_URL}) (Azure AI Foundry GPT-5.2 · Ollama)를 참고하세요."
-        )
-        source = (
-            "원본: [`runs.csv`](benchmarks/llm_pareto/runs.csv) · "
-            "[`pareto.csv`](benchmarks/llm_pareto/pareto.csv) · "
-            "[`summary.csv`](benchmarks/llm_pareto/summary.csv) · "
-            "[설정](benchmarks/llm_pareto/config.json) · "
-            f"[환경](benchmarks/llm_pareto/environment.json) (Python {python})<br>\n"
-            "재현: `uv run hpo-lab llm-pareto --mode quick`"
-        )
+        header = "| 방법 | 검증 MSE ↓ | 홀드아웃 MSE ↓ | 홀드아웃 범위 | 개선율 | 학습 횟수 | 탐색(초) |"
     else:
-        heading = "## 🎯 Reproducible LLM Pareto benchmark snapshot"
         setup = (
-            f"**{cohort['name']} · {cohort['n_items']} items ({n_workloads} workloads) · "
-            f"{experiment['n_trials']} trials/method · {experiment['cv_folds']}-fold CV · "
-            f"{n_seeds} seeds ({seeds})**"
+            f"Diabetes regression, {data['samples']} rows, {data['features']} features. "
+            f"Each optimizer used {exp['n_trials']} trials and {exp['cv_folds']}-fold CV per seed ({seeds})."
         )
-        headers = (
-            "| Method | Holdout HV ↑ (mean ± 95% CI) | Knee Acc ↑ (mean ± 95% CI) | "
-            "Knee Cost/1k ↓ (mean ± 95% CI) | CV evals | Good fit |\n"
-            "|---|---:|---:|---:|---:|---|"
+        header = "| Method | CV MSE ↓ | Holdout MSE ↓ | Holdout range | Improvement | Fits | Search (s) |"
+    table = [header, "|---|---:|---:|---:|---:|---:|---:|"]
+    for method, group in grouped.items():
+        cv = mean(float(r["best_cv_loss"]) for r in group)
+        losses = [float(r["holdout_loss"]) for r in group]
+        relative = mean(1 - loss / base[r["seed"]] for loss, r in zip(losses, group))
+        change = "—" if method == "Baseline" else f"{relative:+.1%}"
+        seconds = mean(float(r["search_seconds"]) for r in group)
+        table.append(
+            f"| {method} | {cv:,.1f} | {mean(losses):,.1f} | {min(losses):,.1f}–{max(losses):,.1f} "
+            f"| {change} | {group[0]['fit_count']} | {seconds:.2f} |"
         )
-        note = (
-            "> **Interpretation:** This is a **deterministic CPU offline item-cohort benchmark** "
-            "built for zero-GPU CI reproducibility. Every Pareto frontier and knee is selected "
-            "strictly on CV before a single unseen holdout evaluation "
-            f"(`HV ref = ({hv_ref_error:.1f}, ${hv_ref_cost:.1f})`). "
-            "`Grid` fixes continuous knobs to strong defaults across all 24 categorical cells "
-            "while adaptive samplers explore all 8 dimensions, so read each mean alongside its "
-            "Student-t 95% CI. For live hardware and API measurements, see "
-            f"[`tune-shrink-serve`]({TUNE_SHRINK_SERVE_URL}) (H100 Unsloth LoRA → TorchAO INT4 → vLLM) and "
-            f"[`when-reasoning-pays-off`]({WHEN_REASONING_URL}) (Azure AI Foundry GPT-5.2 & Ollama)."
+    return "\n\n".join((setup, "\n".join(table), _source("quick", environment)))
+
+
+def _mean_ci(values: list[float], digits: int, unit: str = "") -> str:
+    half_width = t.ppf(0.975, df=len(values) - 1) * stdev(values) / math.sqrt(len(values))
+    return f"{mean(values):.{digits}f}{unit} ± {half_width:.{digits}f}{unit}"
+
+
+def render_llm_pareto(language: str, rows: Rows, config: dict, environment: dict) -> str:
+    exp = config["experiment"]
+    seeds = ", ".join(map(str, exp["seeds"]))
+    n_items = config["cohort"]["n_items"]
+    if language == "ko":
+        setup = (
+            f"가상 문항 {n_items}건, 시드 {seeds}. 탐색기마다 후보 {exp['n_trials']}개를 "
+            f"{exp['cv_folds']}개 묶음에서 채점했습니다. 아래는 홀드아웃 모의평가 결과입니다."
         )
-        source = (
-            "Source: [`runs.csv`](benchmarks/llm_pareto/runs.csv) · "
-            "[`pareto.csv`](benchmarks/llm_pareto/pareto.csv) · "
-            "[`summary.csv`](benchmarks/llm_pareto/summary.csv) · "
-            "[config](benchmarks/llm_pareto/config.json) · "
-            f"[environment](benchmarks/llm_pareto/environment.json) (Python {python})<br>\n"
-            "Reproduce: `uv run hpo-lab llm-pareto --mode quick`"
+        header = "| 방법 | HV ↑ | 예상 정답률 ↑ | 추정 비용(USD/1천 건) ↓ | 채점 횟수 | 최종 후보 수 |"
+    else:
+        setup = (
+            f"{n_items} synthetic items, seeds {seeds}. Each optimizer scored {exp['n_trials']} "
+            f"candidates in {exp['cv_folds']} batches. The table shows simulated holdout results."
         )
-
-    table_rows = []
-    for row in values:
-        hv_text = _format_mean_ci(row["hv_mean"], row["hv_ci95"], 3)
-        acc_text = (
-            f"{row['acc_mean']:.1f}% ± {row['acc_ci95']:.1f}%"
-            if math.isfinite(row["acc_ci95"])
-            else f"{row['acc_mean']:.1f}%"
-        )
-        cost_text = f"${_format_mean_ci(row['cost_mean'], row['cost_ci95'], 3)}"
-        table_rows.append(
-            f"| **{row['method']}** | {hv_text} | {acc_text} | {cost_text} | "
-            f"{row['cv_evals']} | {LLM_GUIDANCE[language][row['method']]} |"
-        )
-    return "\n\n".join(
-        [heading, setup, headers + "\n" + "\n".join(table_rows), note, source]
-    )
+        header = "| Method | HV ↑ | Expected accuracy ↑ | Modeled USD/1k ↓ | Batch scores | Final candidates |"
+    table = [header, "|---|---:|---:|---:|---:|---:|"]
+    for method, group in group_by_method(rows).items():
+        hv = _mean_ci([float(r["holdout_hypervolume"]) for r in group], 3)
+        acc = _mean_ci([100 * float(r["knee_holdout_accuracy"]) for r in group], 1, "%")
+        cost = _mean_ci([float(r["knee_holdout_cost"]) for r in group], 3)
+        counts = [int(r["holdout_eval_count"]) for r in group]
+        span = str(min(counts)) if min(counts) == max(counts) else f"{min(counts)}–{max(counts)}"
+        table.append(f"| {method} | {hv} | {acc} | {cost} | {group[0]['cv_eval_count']} | {span} |")
+    return "\n\n".join((setup, "\n".join(table), _source("llm_pareto", environment)))
 
 
-def _replace_block(
-    content: str,
-    start: str,
-    end: str,
-    rendered: str,
-    *,
-    filename: str,
-    label: str,
-) -> str:
-    if start not in content or end not in content:
-        raise ValueError(f"{filename} is missing {label} markers.")
-    prefix, remainder = content.split(start, 1)
-    _, suffix = remainder.split(end, 1)
-    return f"{prefix}{start}\n\n{rendered}\n\n{end}{suffix}"
+def _replace_block(content: str, name: str, rendered: str) -> str:
+    start, end = f"<!-- {name}:start -->", f"<!-- {name}:end -->"
+    if content.count(start) != 1 or content.count(end) != 1 or content.index(end) < content.index(start):
+        raise ValueError(f"Expected exactly one ordered pair of {name} markers.")
+    return f"{content.split(start)[0]}{start}\n\n{rendered}\n\n{end}{content.split(end)[1]}"
 
 
-def update_readme(path: Path, rendered: str) -> str:
-    content = path.read_text(encoding="utf-8")
-    return _replace_block(
-        content,
-        START,
-        END,
-        rendered,
-        filename=path.name,
-        label="benchmark snapshot",
-    )
-
-
-def update_readme_llm(content: str, rendered: str, *, filename: str) -> str:
-    return _replace_block(
-        content,
-        LLM_START,
-        LLM_END,
-        rendered,
-        filename=filename,
-        label="LLM Pareto snapshot",
-    )
+def _pages(root: Path) -> dict[Path, str]:
+    tabular = load_snapshot(root)
+    llm = load_llm_snapshot(root)
+    for key in ("source_sha256", "lockfile_sha256"):
+        if tabular[2][key] != llm[2][key]:
+            raise ValueError(f"The two chapters have different {key} values. Rerun both together.")
+    history = _check_tables(root / "quick", *tabular[:2])
+    _check_tables(root / "llm_pareto", *llm[:2])
+    pages = {}
+    for language, name in (("en", "README.md"), ("ko", "README_KR.md")):
+        path = ROOT / name
+        content = path.read_text(encoding="utf-8")
+        content = _replace_block(content, "first-grid", render_intro(language, history, tabular[0]))
+        content = _replace_block(content, "benchmark-snapshot", render(language, *tabular))
+        pages[path] = _replace_block(content, "llm-pareto-snapshot", render_llm_pareto(language, *llm))
+    return pages
 
 
 def validate_headline_chart(path: Path = HEADLINE_CHART_PATH) -> None:
-    if not path.is_file():
-        raise ValueError(f"Headline chart is missing: {path}")
     data = path.read_bytes()
     if not data.startswith(PNG_SIGNATURE):
         raise ValueError(f"Headline chart is not a valid PNG: {path}")
     if len(data) >= MAX_HEADLINE_CHART_BYTES:
-        raise ValueError(
-            f"Headline chart is {len(data)} bytes; must be < {MAX_HEADLINE_CHART_BYTES}."
-        )
+        raise ValueError(f"Headline chart must be < {MAX_HEADLINE_CHART_BYTES} bytes.")
 
 
-def render_headline_chart(output_path: Path = HEADLINE_CHART_PATH) -> Path:
-    os.environ.setdefault("MPLBACKEND", "Agg")
-    src_dir = str(ROOT / "src")
-    if src_dir not in sys.path:
-        sys.path.insert(0, src_dir)
-
+def render_headline_chart(output_path: Path = HEADLINE_CHART_PATH, root: Path = TRACKED) -> Path:
     import matplotlib
 
     matplotlib.use("Agg", force=True)
     import matplotlib.pyplot as plt
-    import pandas as pd
-
     from hpo_lab.plots import plot_headline_summary
 
-    tabular_runs = pd.read_csv(RUNS_PATH)
-    llm_runs = pd.read_csv(LLM_RUNS_PATH)
-    llm_pareto = pd.read_csv(LLM_PARETO_PATH)
-
-    output_path = Path(output_path)
-    output_path.parent.mkdir(parents=True, exist_ok=True)
-    figure, _ = plot_headline_summary(tabular_runs, llm_runs, llm_pareto)
+    figure, _ = plot_headline_summary(
+        pd.read_csv(root / "quick/runs.csv"),
+        pd.read_csv(root / "llm_pareto/runs.csv"),
+        pd.read_csv(root / "llm_pareto/pareto.csv"),
+    )
     try:
         figure.savefig(output_path, dpi=150, bbox_inches="tight")
     finally:
         plt.close(figure)
-
     validate_headline_chart(output_path)
     return output_path
 
 
-def main() -> int:
-    parser = argparse.ArgumentParser()
-    parser.add_argument("--check", action="store_true")
-    args = parser.parse_args()
-    rows, config, environment = load_snapshot()
-    llm_rows, llm_config, llm_environment = load_llm_snapshot()
-    stale = []
-    for language, filename in (("en", "README.md"), ("ko", "README_KR.md")):
-        path = ROOT / filename
-        expected = update_readme(path, render(language, rows, config, environment))
-        expected = update_readme_llm(
-            expected,
-            render_llm_pareto(
-                language,
-                llm_rows,
-                llm_config,
-                llm_environment,
-            ),
-            filename=filename,
-        )
-        if args.check:
-            if path.read_text(encoding="utf-8") != expected:
-                stale.append(filename)
-        else:
-            path.write_text(expected, encoding="utf-8")
-            print(f"updated {filename}")
+def _digests(root: Path, chart: Path) -> dict[str, str]:
+    # Verify the published bytes and their inputs, not another machine's font rendering.
+    paths = {f"{d}/{f}": root / d / f for d, names in PUBLIC_FILES.items() for f in names}
+    paths["src/hpo_lab/plots.py"] = ROOT / "src/hpo_lab/plots.py"
+    paths["tools/render_benchmark_snapshot.py"] = Path(__file__)
+    hashes = {
+        name: hashlib.sha256(path.read_text(encoding="utf-8").encode()).hexdigest()
+        for name, path in paths.items()
+    }
+    hashes[HEADLINE_CHART_PATH.name] = hashlib.sha256(chart.read_bytes()).hexdigest()
+    return hashes
 
-    if args.check:
-        if stale:
-            raise SystemExit(f"Stale benchmark tables: {', '.join(stale)}")
-        try:
-            validate_headline_chart(HEADLINE_CHART_PATH)
-        except ValueError as error:
-            raise SystemExit(str(error)) from error
-    else:
-        render_headline_chart(HEADLINE_CHART_PATH)
-        print(f"updated {HEADLINE_CHART_PATH.relative_to(ROOT)}")
+
+def _comparable(path: Path) -> pd.DataFrame:
+    frame = pd.read_csv(path, float_precision="round_trip")
+    for column in ("best_params", "knee_params"):
+        if column in frame:
+            frame = frame.join(pd.json_normalize(frame.pop(column).map(json.loads)))
+    keys = [key for key in ("method", "seed", "trial") if key in frame]
+    frame = frame.set_index(keys).sort_index()
+    if not frame.index.is_unique:
+        raise ValueError(f"{path}: duplicate key in {keys}")
+    return frame.drop(columns=[col for col in frame if "seconds" in col])
+
+
+def compare_runs(candidate: Path, reference: Path = TRACKED) -> None:
+    for folder, names in PUBLIC_FILES.items():
+        for name in names:
+            actual = candidate / folder / name
+            published = reference / folder / name
+            if name == "config.json" and json.loads(actual.read_text()) != json.loads(published.read_text()):
+                raise ValueError(f"{folder}/{name}: dataset or settings changed")
+            if name.endswith(".csv"):
+                try:
+                    pd.testing.assert_frame_equal(
+                        _comparable(actual), _comparable(published),
+                        check_exact=False, rtol=1e-9, atol=1e-12,
+                    )
+                except AssertionError as error:
+                    raise ValueError(f"{folder}/{name} differs from the snapshot: {error}") from error
+
+
+def check(candidate: Path | None) -> None:
+    for path, expected in _pages(TRACKED).items():
+        if path.read_text(encoding="utf-8") != expected:
+            raise ValueError(f"{path.name}: stale generated tables")
+    validate_headline_chart(HEADLINE_CHART_PATH)
+    recorded = json.loads((TRACKED / "manifest.json").read_text(encoding="utf-8"))
+    for name, digest in _digests(TRACKED, HEADLINE_CHART_PATH).items():
+        if recorded.get(name) != digest:
+            raise ValueError(f"{name}: stale published evidence; re-render the snapshot")
+    if candidate is not None:
+        _pages(candidate)
+        compare_runs(candidate)
+
+
+def publish(candidate: Path | None) -> None:
+    # Prepare and validate both chapters before replacing any published file.
+    with TemporaryDirectory(dir=ROOT) as workdir:
+        stage = Path(workdir)
+        source = TRACKED
+        updates = []
+        if candidate is not None:
+            source = stage / "benchmarks"
+            for folder, names in PUBLIC_FILES.items():
+                (source / folder).mkdir(parents=True)
+                for name in names:
+                    staged = source / folder / name
+                    shutil.copyfile(candidate / folder / name, staged)
+                    updates.append((staged, TRACKED / folder / name))
+        for path, content in _pages(source).items():
+            staged = stage / path.name
+            staged.write_text(content, encoding="utf-8")
+            updates.append((staged, path))
+        chart = render_headline_chart(stage / HEADLINE_CHART_PATH.name, source)
+        updates.append((chart, HEADLINE_CHART_PATH))
+        manifest = stage / "manifest.json"
+        manifest.write_text(json.dumps(_digests(source, chart), indent=2) + "\n", encoding="utf-8")
+        updates.append((manifest, TRACKED / manifest.name))
+        for staged, target in updates:
+            staged.replace(target)
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--check", action="store_true", help="Verify without writing.")
+    parser.add_argument(
+        "--from-runs", type=Path, metavar="DIR",
+        help="Compare (--check) or publish DIR/quick and DIR/llm_pareto from the CLI.",
+    )
+    args = parser.parse_args()
+    try:
+        if args.check:
+            check(args.from_runs)
+            print("Published evidence matches the supplied runs." if args.from_runs else "Snapshot verified.")
+        else:
+            publish(args.from_runs)
+            print("Updated both READMEs, the headline chart and the evidence manifest.")
+    except (ValueError, KeyError, OSError) as error:
+        parser.error(str(error))
     return 0
 
 

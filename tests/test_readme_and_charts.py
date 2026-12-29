@@ -1,10 +1,13 @@
 from __future__ import annotations
 
 from copy import deepcopy
+import csv
 import importlib.util
 import json
 from pathlib import Path
+import shutil
 
+import pandas as pd
 import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -119,3 +122,86 @@ def test_validate_llm_snapshot_rejects_duplicates_and_wrong_budgets() -> None:
     non_finite_metric[0]["holdout_hypervolume"] = "nan"
     with pytest.raises(ValueError, match="must be finite"):
         SNAPSHOT_MODULE.validate_llm_snapshot(non_finite_metric, config)
+
+
+@pytest.mark.parametrize("loss", ["nan", "-0.1", "inf"])
+def test_invalid_tabular_losses_cannot_reach_the_readme(loss: str) -> None:
+    rows, config, _ = SNAPSHOT_MODULE.load_snapshot()
+    rows[1]["holdout_loss"] = loss
+    with pytest.raises(ValueError, match="holdout_loss must be finite and nonnegative"):
+        SNAPSHOT_MODULE.validate(rows, config)
+
+
+@pytest.mark.parametrize("language", ["ko", "en"])
+def test_first_exercise_uses_trial_scores_before_revealing_holdout(language: str) -> None:
+    rows, _, _ = SNAPSHOT_MODULE.load_snapshot()
+    history = pd.read_csv(ROOT / "benchmarks/quick/history.csv")
+    first = history.query(
+        "method == 'Grid' and seed == 42 and max_depth == 2 and n_estimators == 100"
+    ).sort_values("learning_rate")
+    history.loc[first.index[0], "cv_loss"] = 9876.5
+    selected = next(row for row in rows if row["method"] == "Grid" and row["seed"] == "42")
+    holdout = f"{float(selected['holdout_loss']):,.1f}"
+    question, answer = SNAPSHOT_MODULE.render_intro(language, history, rows).split("<details>")
+    assert "9,876.5" in question
+    assert holdout not in question and holdout in answer
+
+
+def test_publication_rejects_a_different_split_before_writing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    candidate = tmp_path / "run"
+    shutil.copytree(ROOT / "benchmarks", candidate)
+    path = candidate / "quick/config.json"
+    config = json.loads(path.read_text())
+    config["dataset"]["split_digests"]["42"] = "different"
+    path.write_text(json.dumps(config))
+    destination = tmp_path / "published"
+    monkeypatch.setattr(SNAPSHOT_MODULE, "ROOT", tmp_path)
+    monkeypatch.setattr(SNAPSHOT_MODULE, "TRACKED", destination)
+    with pytest.raises(ValueError, match="Diabetes split"):
+        SNAPSHOT_MODULE.publish(candidate)
+    assert not destination.exists()
+
+
+def test_readme_check_rejects_a_different_png(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    chart = tmp_path / HEADLINE_CHART.name
+    chart.write_bytes(HEADLINE_CHART.read_bytes() + b"unrelated content")
+    monkeypatch.setattr(SNAPSHOT_MODULE, "HEADLINE_CHART_PATH", chart)
+    with pytest.raises(ValueError, match="stale published evidence"):
+        SNAPSHOT_MODULE.check(None)
+
+
+def test_fresh_run_comparison_ignores_timing_not_scores(tmp_path: Path) -> None:
+    candidate = tmp_path / "recheck"
+    shutil.copytree(ROOT / "benchmarks", candidate)
+    path = candidate / "quick" / "runs.csv"
+    with path.open(encoding="utf-8", newline="") as handle:
+        rows = list(csv.DictReader(handle))
+
+    def write_rows() -> None:
+        with path.open("w", encoding="utf-8", newline="") as handle:
+            writer = csv.DictWriter(handle, fieldnames=rows[0])
+            writer.writeheader()
+            writer.writerows(rows)
+
+    rows[1]["search_seconds"] = "999"
+    write_rows()
+    SNAPSHOT_MODULE.compare_runs(candidate)
+    loss = float(rows[1]["holdout_loss"])
+    for change in (-1, 1):
+        rows[1]["holdout_loss"] = str(loss + change)
+        write_rows()
+        with pytest.raises(ValueError, match="quick/runs.csv differs"):
+            SNAPSHOT_MODULE.compare_runs(candidate)
+
+
+def test_publishing_requires_complete_trial_evidence(tmp_path: Path) -> None:
+    candidate = tmp_path / "partial"
+    shutil.copytree(ROOT / "benchmarks", candidate)
+    path = candidate / "llm_pareto" / "trials.csv"
+    path.write_text("\n".join(path.read_text().splitlines()[:-1]), encoding="utf-8")
+    with pytest.raises(ValueError, match="trial count"):
+        SNAPSHOT_MODULE.check(candidate)

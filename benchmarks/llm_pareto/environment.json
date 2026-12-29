@@ -1,12 +1,19 @@
 {
-  "captured_at": "2026-12-01",
+  "captured_at": "2026-12-29T11:34:54+00:00",
+  "source_commit": "e254ab4974e1d02b8fb77f0b78e6c73cf4b67260",
+  "source_dirty": false,
+  "source_sha256": "3ee6a972c75cc8e2881cf1a13f095af5828e23d87881edd6c805fb10d9fa9de4",
+  "lockfile_sha256": "f8fd5e15d0d91c110f2c0de99623f1f8a5f9636e2df8dddec2b80004bc0755ce",
   "python": "3.11.17",
-  "platform": "macOS-27.0.1-arm64-arm-64bit",
+  "platform": "Darwin-27.0.0-arm64",
   "packages": {
+    "hpo-learning-lab": "2.0.0",
     "numpy": "2.4.6",
     "pandas": "3.0.3",
     "scikit-learn": "1.9.0",
+    "lightgbm": "4.6.0",
     "optuna": "4.9.0",
+    "cmaes": "0.13.0",
     "scipy": "1.17.1",
     "matplotlib": "3.11.0"
   }

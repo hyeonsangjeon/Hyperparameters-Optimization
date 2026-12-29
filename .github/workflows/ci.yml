@@ -17,6 +17,9 @@ jobs:
   test:
     runs-on: ubuntu-latest
     timeout-minutes: 20
+    env:
+      MPLBACKEND: Agg
+      UV_PYTHON: "3.11"
 
     steps:
       - uses: actions/checkout@v4
@@ -24,25 +27,31 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.11"
-          cache: pip
 
-      - name: Install project
-        run: python -m pip install --upgrade pip && python -m pip install -e ".[dev]"
+      - uses: astral-sh/setup-uv@v6
+        with:
+          enable-cache: true
+
+      - name: Install the locked environment
+        run: |
+          uv sync --locked --extra dev
+          echo "$GITHUB_WORKSPACE/.venv/bin" >> "$GITHUB_PATH"
 
       - name: Run tests
         run: pytest
 
-      - name: Verify generated notebooks
+      - name: Verify tutorials and published evidence
         run: |
           python tools/build_notebooks.py --check
           python tools/execute_notebooks.py --check
-          python tools/render_benchmark_snapshot.py --check
+          hpo-lab benchmark --mode quick --output-dir artifacts/recheck/quick
+          hpo-lab llm-pareto --mode quick --output-dir artifacts/recheck/llm_pareto
+          python tools/render_benchmark_snapshot.py --from-runs artifacts/recheck --check
 
       - name: Execute tutorial end to end
         env:
           HPO_MODE: smoke
           HPO_N_JOBS: "1"
-          MPLBACKEND: Agg
         run: |
           jupyter nbconvert \
             --to notebook \
