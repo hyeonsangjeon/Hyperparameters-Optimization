@@ -535,6 +535,11 @@ def test_benchmark_save_exports_expected_artifacts(
     assert config_data["cohort"]["cohort_seed"] == 2026
     assert config_data["cohort"]["evaluation_kind"] == "simulated"
     assert config_data["cohort"]["scoring_kind"] == "expected_correctness"
+    for key, choices in config_data["categorical_choices"].items():
+        assert set(trials[key]).issubset(choices)
+    assert set(config_data["categorical_choices"]["lora_rank"]) > set(
+        config_data["experiment"]["grid_lora_ranks"]
+    )
     assert config_data["experiment"] == json.loads(
         json.dumps(llm_smoke_result.config.as_dict())
     )

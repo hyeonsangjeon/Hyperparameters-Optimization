@@ -290,7 +290,7 @@ def run_conditional_search(
                 "n_estimators",
                 config.min_n_estimators,
                 config.max_n_estimators,
-                step=10,
+                step=config.n_estimators_step,
             ),
         }
         if boosting_type == "gbdt":
@@ -382,7 +382,7 @@ def run_multiobjective_search(
                 "n_estimators",
                 config.min_n_estimators,
                 config.max_n_estimators,
-                step=10,
+                step=config.n_estimators_step,
             ),
         }
         mean_loss, std_loss, elapsed = evaluate_cv(

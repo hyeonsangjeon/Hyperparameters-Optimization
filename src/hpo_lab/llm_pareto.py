@@ -33,6 +33,13 @@ QUANTIZATIONS = ("bf16", "int4_ptq", "int4_qat")
 REASONING_EFFORTS = ("none", "low", "medium", "high")
 LORA_RANKS = (4, 8, 16, 32, 64)
 LORA_ALPHA_RATIOS = (1.0, 2.0)
+CATEGORICAL_CHOICES = {
+    "backend": BACKENDS,
+    "lora_rank": LORA_RANKS,
+    "lora_alpha_ratio": LORA_ALPHA_RATIOS,
+    "quantization": QUANTIZATIONS,
+    "reasoning_effort": REASONING_EFFORTS,
+}
 
 PARAM_KEYS = (
     "backend",
@@ -226,13 +233,6 @@ class LLMParetoConfig:
     def validate_grid(self) -> None:
         """Check Grid's budget and points before Optuna samples them."""
 
-        choices = {
-            "backend": BACKENDS,
-            "lora_rank": LORA_RANKS,
-            "lora_alpha_ratio": LORA_ALPHA_RATIOS,
-            "quantization": QUANTIZATIONS,
-            "reasoning_effort": REASONING_EFFORTS,
-        }
         bounds = {
             "learning_rate": (self.min_learning_rate, self.max_learning_rate),
             "temperature": (self.min_temperature, self.max_temperature),
@@ -240,8 +240,8 @@ class LLMParetoConfig:
         }
         for name, values in self.grid_space.items():
             for value in values:
-                if name in choices:
-                    valid = value in choices[name]
+                if name in CATEGORICAL_CHOICES:
+                    valid = value in CATEGORICAL_CHOICES[name]
                 else:
                     low, high = bounds[name]
                     valid = (
@@ -461,9 +461,11 @@ class LLMParetoBenchmarkResult:
                 "baseline_params": BASELINE_PARAMS,
             },
             "experiment": self.config.as_dict(),
+            "categorical_choices": CATEGORICAL_CHOICES,
+            "learning_rate_scale": "log",
         }
         (output_path / "config.json").write_text(
-            json.dumps(manifest, indent=2),
+            json.dumps(manifest, indent=2) + "\n",
             encoding="utf-8",
         )
         knee_params = {

@@ -49,6 +49,7 @@ class ExperimentConfig:
     nested_outer_folds: int = 2
     nested_inner_folds: int = 2
     nested_trials: int = 3
+    n_estimators_step: int = 10
 
     def __post_init__(self) -> None:
         validate_budget(self.n_trials, self.cv_folds, self.seeds)
@@ -61,6 +62,7 @@ class ExperimentConfig:
             "max_max_depth",
             "min_n_estimators",
             "max_n_estimators",
+            "n_estimators_step",
         ):
             value = getattr(self, key)
             if type(value) is not int or value < 1:
@@ -81,8 +83,10 @@ class ExperimentConfig:
             raise ValueError("min_max_depth cannot exceed max_max_depth.")
         if self.min_n_estimators > self.max_n_estimators or (
             self.max_n_estimators - self.min_n_estimators
-        ) % 10:
-            raise ValueError("n_estimators bounds must be ordered and span steps of 10.")
+        ) % self.n_estimators_step:
+            raise ValueError(
+                f"n_estimators bounds must be ordered and span steps of {self.n_estimators_step}."
+            )
         if self.timeout_seconds is not None and not 0 < self.timeout_seconds < math.inf:
             raise ValueError("timeout_seconds must be positive and finite, or None.")
         if type(self.n_jobs) is not int or self.n_jobs == 0:
@@ -113,9 +117,9 @@ class ExperimentConfig:
                 raise ValueError(f"Grid {key} must be within [{low}, {high}].")
             if key != "learning_rate" and not all(type(v) is int for v in values):
                 raise ValueError(f"Grid {key} candidates must be integers.")
-        if any((n - self.min_n_estimators) % 10 for n in self.grid_n_estimators):
+        if any((n - self.min_n_estimators) % self.n_estimators_step for n in self.grid_n_estimators):
             raise ValueError(
-                "Grid n_estimators must use steps of 10 from min_n_estimators."
+                f"Grid n_estimators must use steps of {self.n_estimators_step} from min_n_estimators."
             )
 
     @classmethod

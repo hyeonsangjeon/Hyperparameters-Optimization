@@ -152,9 +152,10 @@ class BenchmarkResult:
                 "split_digests": self.split_digests,
             },
             "experiment": self.config.as_dict(),
+            "learning_rate_scale": "log",
         }
         (output_path / "config.json").write_text(
-            json.dumps(manifest, indent=2),
+            json.dumps(manifest, indent=2) + "\n",
             encoding="utf-8",
         )
         best_params = {
@@ -238,7 +239,7 @@ def _suggest_params(
             "n_estimators",
             config.min_n_estimators,
             config.max_n_estimators,
-            step=10,
+            step=config.n_estimators_step,
         ),
     }
 
@@ -663,8 +664,9 @@ def _decode_gp_point(
             + point[1] * (config.max_max_depth - config.min_max_depth)
         )
     )
-    estimator_steps = (config.max_n_estimators - config.min_n_estimators) // 10
-    n_estimators = config.min_n_estimators + 10 * int(np.rint(point[2] * estimator_steps))
+    step = config.n_estimators_step
+    estimator_steps = (config.max_n_estimators - config.min_n_estimators) // step
+    n_estimators = config.min_n_estimators + step * int(np.rint(point[2] * estimator_steps))
     return {
         "learning_rate": learning_rate,
         "max_depth": int(
@@ -751,7 +753,7 @@ def _objective_fingerprint(
             "n_estimators": [
                 config.min_n_estimators,
                 config.max_n_estimators,
-                10,
+                config.n_estimators_step,
             ],
         },
         "grid_space": config.grid_space if method == "Grid" else None,

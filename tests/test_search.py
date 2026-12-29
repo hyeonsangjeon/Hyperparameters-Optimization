@@ -203,11 +203,12 @@ def test_gp_uses_the_same_estimator_steps_as_the_grid(smoke_config: ExperimentCo
     config = replace(
         smoke_config,
         min_n_estimators=105,
-        max_n_estimators=125,
-        grid_n_estimators=(105, 125),
+        max_n_estimators=126,
+        n_estimators_step=7,
+        grid_n_estimators=(105, 126),
     )
-    result = run_benchmark(config, methods=("Grid", "GP"))
-    assert set(result.history["n_estimators"]).issubset({105, 115, 125})
+    result = run_benchmark(config, methods=("Grid", "Random", "GP"))
+    assert set(result.history["n_estimators"]).issubset({105, 112, 119, 126})
 
 
 def test_persistent_study_resumes_to_target_total(
