@@ -20,8 +20,9 @@ from sklearn.gaussian_process import GaussianProcessRegressor
 from sklearn.gaussian_process.kernels import Matern
 from sklearn.model_selection import KFold, StratifiedKFold, cross_val_score
 
-from hpo_lab.config import ExperimentConfig
+from hpo_lab.config import METHODS, ExperimentConfig
 from hpo_lab.data import (
+    DEFAULT_TEST_SIZE,
     DatasetBundle,
     DatasetSplit,
     load_dataset,
@@ -29,8 +30,7 @@ from hpo_lab.data import (
     predict_for_metric,
     split_dataset,
 )
-
-METHODS = ("Grid", "Random", "TPE", "GP", "CMA-ES")
+from hpo_lab.provenance import write_environment
 
 
 @dataclass
@@ -43,11 +43,13 @@ class SearchRun:
     holdout_metric: float
     holdout_loss: float
     search_seconds: float
+    timing_basis: str
     evaluation_seconds: float
     optimizer_overhead_seconds: float
     train_seconds: float
     predict_milliseconds: float
     fit_count: int
+    requested_trees_cv: int
     history: pd.DataFrame
     study: optuna.Study | None = field(repr=False, default=None)
 
@@ -55,16 +57,19 @@ class SearchRun:
         return {
             "method": self.method,
             "seed": self.seed,
+            "evaluation_kind": "measured",
             "best_cv_loss": self.best_cv_loss,
             "best_cv_std": self.best_cv_std,
             "holdout_metric": self.holdout_metric,
             "holdout_loss": self.holdout_loss,
             "search_seconds": self.search_seconds,
+            "timing_basis": self.timing_basis,
             "evaluation_seconds": self.evaluation_seconds,
             "optimizer_overhead_seconds": self.optimizer_overhead_seconds,
             "train_seconds": self.train_seconds,
             "predict_milliseconds": self.predict_milliseconds,
             "fit_count": self.fit_count,
+            "requested_trees_cv": self.requested_trees_cv,
             "best_params": json.dumps(self.best_params, sort_keys=True),
         }
 
@@ -74,6 +79,7 @@ class BenchmarkResult:
     dataset: DatasetBundle
     config: ExperimentConfig
     runs: list[SearchRun]
+    split_digests: dict[int, str]
 
     @property
     def runs_frame(self) -> pd.DataFrame:
@@ -98,16 +104,19 @@ class BenchmarkResult:
                 {
                     "method": method,
                     "runs": count,
+                    "evaluation_kind": "measured",
                     "cv_loss_mean": group["best_cv_loss"].mean(),
                     "cv_loss_ci95": cv_ci,
                     "holdout_metric_mean": group["holdout_metric"].mean(),
                     "holdout_loss_mean": group["holdout_loss"].mean(),
                     "holdout_loss_ci95": holdout_ci,
                     "search_seconds_mean": group["search_seconds"].mean(),
+                    "timing_basis": group["timing_basis"].iloc[0],
                     "optimizer_overhead_seconds_mean": group[
                         "optimizer_overhead_seconds"
                     ].mean(),
                     "fit_count_mean": group["fit_count"].mean(),
+                    "requested_trees_cv_mean": group["requested_trees_cv"].mean(),
                 }
             )
         return pd.DataFrame(rows).sort_values(
@@ -136,6 +145,11 @@ class BenchmarkResult:
                 "scoring": self.dataset.scoring,
                 "metric_name": self.dataset.metric_name,
                 "loss_name": self.dataset.loss_name,
+                "samples": len(self.dataset.X),
+                "features": len(self.dataset.X.columns),
+                "model": "LightGBM",
+                "test_size": DEFAULT_TEST_SIZE,
+                "split_digests": self.split_digests,
             },
             "experiment": self.config.as_dict(),
         }
@@ -151,6 +165,7 @@ class BenchmarkResult:
             json.dumps(best_params, indent=2, sort_keys=True),
             encoding="utf-8",
         )
+        write_environment(output_path)
         return output_path
 
 
@@ -182,6 +197,10 @@ def evaluate_cv(
 ) -> tuple[float, float, float]:
     """Evaluate one configuration on the same deterministic CV folds."""
 
+    if dataset.task == "classification" and (
+        split.train_y.nunique() != 2 or split.train_y.value_counts().min() < cv_folds
+    ):
+        raise ValueError("ROC AUC needs at least cv_folds training rows per class.")
     model = make_model(dataset, params, seed=seed)
     cv = _cv_splitter(dataset, cv_folds, seed)
     started = perf_counter()
@@ -268,6 +287,7 @@ def run_search(
 ) -> SearchRun:
     """Run one optimizer without touching the holdout split during selection."""
 
+    config.validate_methods((method,))
     with _study_lock(storage):
         return _run_search(
             method,
@@ -290,8 +310,6 @@ def _run_search(
     storage: str | None,
     study_name: str | None,
 ) -> SearchRun:
-    if method not in METHODS:
-        raise ValueError(f"Unknown method {method!r}; choose one of {METHODS}.")
     if method == "GP":
         if storage is not None:
             raise ValueError("Persistent storage is currently supported for Optuna samplers only.")
@@ -392,6 +410,7 @@ def _run_search(
             {
                 "method": method,
                 "seed": seed,
+                "evaluation_kind": "measured",
                 "trial": completed_number,
                 "optuna_trial_id": trial.number,
                 "cv_loss": value,
@@ -404,10 +423,8 @@ def _run_search(
             }
         )
 
-    evaluation_seconds = sum(
-        float(trial.user_attrs.get("eval_seconds", 0.0))
-        for trial in complete
-    )
+    history = pd.DataFrame(history_rows)
+    evaluation_seconds = cumulative
     search_seconds = sum(
         trial.duration.total_seconds()
         for trial in complete
@@ -422,16 +439,14 @@ def _run_search(
         holdout_metric=metric,
         holdout_loss=dataset.metric_to_loss(metric),
         search_seconds=search_seconds,
+        timing_basis="optuna_trial_duration_sum",
         evaluation_seconds=evaluation_seconds,
         optimizer_overhead_seconds=max(0.0, search_seconds - evaluation_seconds),
         train_seconds=train_seconds,
         predict_milliseconds=predict_milliseconds,
-        fit_count=sum(
-            int(trial.user_attrs.get("fit_count", config.cv_folds))
-            for trial in complete
-        )
-        + 1,
-        history=pd.DataFrame(history_rows),
+        fit_count=int(history["fit_count"].sum()) + 1,
+        requested_trees_cv=int((history["fit_count"] * history["n_estimators"]).sum()),
+        history=history,
         study=study,
     )
 
@@ -468,11 +483,13 @@ def run_baseline(
         holdout_metric=metric,
         holdout_loss=dataset.metric_to_loss(metric),
         search_seconds=search_seconds,
+        timing_basis="baseline_cv",
         evaluation_seconds=search_seconds,
         optimizer_overhead_seconds=0.0,
         train_seconds=train_seconds,
         predict_milliseconds=predict_milliseconds,
         fit_count=config.cv_folds + 1,
+        requested_trees_cv=model.n_estimators * config.cv_folds,
         history=pd.DataFrame(),
     )
 
@@ -480,24 +497,25 @@ def run_baseline(
 def run_benchmark(
     config: ExperimentConfig,
     *,
-    dataset_name: str = "diabetes",
+    dataset_name: str | None = None,
+    dataset: DatasetBundle | None = None,
     methods: Iterable[str] | None = None,
 ) -> BenchmarkResult:
-    """Run baseline and optimizers over identical dataset seeds and budgets."""
+    """Benchmark a bundle or a named built-in dataset (diabetes by default)."""
 
-    optuna.logging.set_verbosity(optuna.logging.WARNING)
-    dataset = load_dataset(dataset_name)
+    if dataset is not None and dataset_name is not None:
+        raise ValueError("Provide either dataset or dataset_name, not both.")
     selected_methods = config.methods if methods is None else tuple(methods)
-    if len(selected_methods) != len(set(selected_methods)):
-        raise ValueError("Duplicate methods are not allowed.")
-    unknown = set(selected_methods) - set(METHODS)
-    if unknown:
-        raise ValueError(f"Unknown methods: {sorted(unknown)}")
-
+    config.validate_methods(selected_methods)
+    if dataset is None:
+        dataset = load_dataset("diabetes" if dataset_name is None else dataset_name)
+    optuna.logging.set_verbosity(optuna.logging.WARNING)
     effective_config = replace(config, methods=selected_methods)
     runs: list[SearchRun] = []
+    split_digests = {}
     for seed in effective_config.seeds:
         split = split_dataset(dataset, seed=seed)
+        split_digests[seed] = split.digest()
         runs.append(run_baseline(dataset, split, effective_config, seed=seed))
         for method in selected_methods:
             runs.append(
@@ -509,7 +527,9 @@ def run_benchmark(
                     seed=seed,
                 )
             )
-    return BenchmarkResult(dataset=dataset, config=effective_config, runs=runs)
+    return BenchmarkResult(
+        dataset=dataset, config=effective_config, runs=runs, split_digests=split_digests
+    )
 
 
 def _run_gp_search(
@@ -576,6 +596,7 @@ def _run_gp_search(
             {
                 "method": "GP",
                 "seed": seed,
+                "evaluation_kind": "measured",
                 "trial": trial_number,
                 "cv_loss": mean_loss,
                 "best_cv_loss": best_so_far,
@@ -594,6 +615,7 @@ def _run_gp_search(
             "timeout_seconds before comparing methods."
         )
     search_seconds = perf_counter() - started
+    history = pd.DataFrame(history_rows)
     best_index = int(np.argmin(losses))
     best_row = history_rows[best_index]
     best_params = {
@@ -617,12 +639,14 @@ def _run_gp_search(
         holdout_metric=metric,
         holdout_loss=dataset.metric_to_loss(metric),
         search_seconds=search_seconds,
+        timing_basis="gp_elapsed_loop",
         evaluation_seconds=cumulative_seconds,
         optimizer_overhead_seconds=max(0.0, search_seconds - cumulative_seconds),
         train_seconds=train_seconds,
         predict_milliseconds=predict_milliseconds,
         fit_count=config.n_trials * config.cv_folds + 1,
-        history=pd.DataFrame(history_rows),
+        requested_trees_cv=int((history["fit_count"] * history["n_estimators"]).sum()),
+        history=history,
     )
 
 
@@ -639,11 +663,8 @@ def _decode_gp_point(
             + point[1] * (config.max_max_depth - config.min_max_depth)
         )
     )
-    estimator_value = (
-        config.min_n_estimators
-        + point[2] * (config.max_n_estimators - config.min_n_estimators)
-    )
-    n_estimators = int(np.rint(estimator_value / 10) * 10)
+    estimator_steps = (config.max_n_estimators - config.min_n_estimators) // 10
+    n_estimators = config.min_n_estimators + 10 * int(np.rint(point[2] * estimator_steps))
     return {
         "learning_rate": learning_rate,
         "max_depth": int(
@@ -738,33 +759,10 @@ def _objective_fingerprint(
             "lightgbm": version("lightgbm"),
             "scikit-learn": version("scikit-learn"),
         },
-        "split_digest": _split_digest(split),
+        "split_digest": split.digest(),
     }
     serialized = json.dumps(manifest, sort_keys=True, separators=(",", ":"))
     return hashlib.sha256(serialized.encode("utf-8")).hexdigest(), manifest
-
-
-def _split_digest(split: DatasetSplit) -> str:
-    digest = hashlib.sha256()
-    for value in (
-        split.train_X,
-        split.train_y,
-        split.test_X,
-        split.test_y,
-    ):
-        digest.update(
-            pd.util.hash_pandas_object(value, index=True)
-            .to_numpy()
-            .tobytes()
-        )
-        if isinstance(value, pd.DataFrame):
-            digest.update(
-                json.dumps(
-                    [str(column) for column in value.columns],
-                    separators=(",", ":"),
-                ).encode("utf-8")
-            )
-    return digest.hexdigest()
 
 
 def _validate_study_fingerprint(

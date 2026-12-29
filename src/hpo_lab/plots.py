@@ -3,12 +3,17 @@
 from __future__ import annotations
 
 import matplotlib.pyplot as plt
+from matplotlib.ticker import MaxNLocator
 import numpy as np
 import pandas as pd
 from scipy.stats import t
 
 from hpo_lab.advanced import MultifidelityResult, MultiObjectiveResult
-from hpo_lab.llm_pareto import LLMParetoBenchmarkResult
+from hpo_lab.llm_pareto import (
+    QUANTIZATIONS,
+    REASONING_EFFORTS,
+    LLMParetoBenchmarkResult,
+)
 from hpo_lab.search import BenchmarkResult
 
 _METHOD_COLORS = {
@@ -34,18 +39,18 @@ _WORKLOAD_STYLES = {
     "domain_adaptation_mcqa": {"color": "#2563EB", "marker": "^"},
 }
 
-_EFFORT_SHORT = {
-    "none": "none",
-    "low": "low",
-    "medium": "med",
-    "high": "high",
-}
+_MODELED_COST = "Modeled cost (USD per 1k requests, not billed)"
+
+
+def _seed_offsets(count: int) -> np.ndarray:
+    return np.linspace(-0.14, 0.14, count) if count > 1 else np.zeros(count)
 
 
 def plot_convergence(result: BenchmarkResult):
-    """Plot mean best-so-far loss with a 95% interval across seeds."""
+    """Plot best-so-far loss with the observed seed range at each trial."""
 
     history = result.history
+    seeds = result.config.seeds
     figure, axis = plt.subplots(figsize=(10, 5.5))
     for method in result.config.methods:
         method_frame = history[history["method"] == method]
@@ -56,25 +61,43 @@ def plot_convergence(result: BenchmarkResult):
             columns="seed",
             values="best_cv_loss",
         )
-        mean = pivot.mean(axis=1)
-        axis.plot(mean.index, mean, label=method, linewidth=2)
+        (line,) = axis.plot(
+            pivot.index,
+            pivot.mean(axis=1),
+            label=method,
+            color=_METHOD_COLORS.get(method),
+            linewidth=2,
+            marker="o" if len(pivot) <= 12 else None,
+            markersize=4,
+        )
         if pivot.shape[1] > 1:
-            critical_value = t.ppf(0.975, df=pivot.shape[1] - 1)
-            ci = (
-                critical_value
-                * pivot.std(axis=1, ddof=1)
-                / np.sqrt(pivot.shape[1])
+            axis.fill_between(
+                pivot.index,
+                pivot.min(axis=1),
+                pivot.max(axis=1),
+                color=line.get_color(),
+                alpha=0.12,
             )
-            axis.fill_between(mean.index, mean - ci, mean + ci, alpha=0.12)
 
     baseline = result.runs_frame.query("method == 'Baseline'")["best_cv_loss"].mean()
-    axis.axhline(baseline, color="black", linestyle="--", label="Baseline")
-    axis.set(
-        xlabel="Completed trials",
-        ylabel=f"Best CV {result.dataset.loss_name} (lower is better)",
-        title="Convergence under an equal trial budget",
+    axis.axhline(
+        baseline,
+        color=_METHOD_COLORS["Baseline"],
+        linestyle="--",
+        label="Baseline mean" if len(seeds) > 1 else "Baseline",
     )
-    axis.grid(alpha=0.2)
+    variation = (
+        f"mean and observed range (min–max) across {len(seeds)} seeds"
+        if len(seeds) > 1
+        else f"seed {seeds[0]}"
+    )
+    axis.set(
+        xlabel="Completed trials per optimizer",
+        ylabel=f"Best CV {result.dataset.loss_name} (lower is better)",
+        title=f"Convergence: {variation}",
+    )
+    axis.xaxis.set_major_locator(MaxNLocator(integer=True))
+    _style_clean_axis(axis)
     axis.legend(ncol=2)
     figure.tight_layout()
     return figure, axis
@@ -85,58 +108,66 @@ def plot_quality_vs_time(result: BenchmarkResult):
 
     summary = result.summary
     figure, axis = plt.subplots(figsize=(8, 5.5))
-    axis.scatter(
-        summary["search_seconds_mean"],
-        summary["holdout_loss_mean"],
-        s=90,
-    )
     for row in summary.itertuples():
-        axis.annotate(
-            row.method,
-            (row.search_seconds_mean, row.holdout_loss_mean),
-            xytext=(6, 5),
-            textcoords="offset points",
+        axis.scatter(
+            row.search_seconds_mean,
+            row.holdout_loss_mean,
+            color=_METHOD_COLORS.get(row.method),
+            label=row.method,
+            s=90,
         )
     axis.set(
-        xlabel="Mean search time (seconds)",
+        xlabel="Mean search time (seconds, excluding the final fit)",
         ylabel=f"Mean holdout {result.dataset.loss_name} (lower is better)",
-        title="Optimization quality versus search cost",
+        title="Holdout loss versus search time",
     )
-    axis.grid(alpha=0.2)
+    _style_clean_axis(axis)
+    axis.legend(ncol=2)
     figure.tight_layout()
     return figure, axis
 
 
 def plot_seed_stability(result: BenchmarkResult):
-    """Expose sensitivity to data splits and random seeds."""
+    """Show each holdout result, separating tied seeds horizontally."""
 
     frame = result.runs_frame
     methods = frame["method"].drop_duplicates().tolist()
-    values = [
-        frame.loc[frame["method"] == method, "holdout_loss"].to_numpy()
-        for method in methods
-    ]
+    losses = frame.pivot(index="method", columns="seed", values="holdout_loss")
+    n_seeds = len(losses.columns)
+    offsets = _seed_offsets(n_seeds)
+    positions = np.arange(len(methods))
     figure, axis = plt.subplots(figsize=(10, 5.5))
-    axis.boxplot(values, tick_labels=methods, showmeans=True)
+    markers = ("o", "s", "^", "D", "v")
+    for i, (seed, values) in enumerate(losses.reindex(methods).items()):
+        axis.scatter(
+            positions + offsets[i],
+            values,
+            label=f"Seed {seed}",
+            marker=markers[i % len(markers)],
+            s=75,
+            zorder=3,
+        )
+    axis.set_xticks(positions, methods)
+    axis.set_xlim(-0.5, len(methods) - 0.5)
     axis.set(
         ylabel=f"Holdout {result.dataset.loss_name} (lower is better)",
-        title="Stability across data splits and random seeds",
+        title="Holdout loss by seed" if n_seeds > 1 else "Holdout loss on one split",
     )
-    axis.tick_params(axis="x", rotation=20)
-    axis.grid(axis="y", alpha=0.2)
+    _style_clean_axis(axis, grid_axis="y")
+    axis.legend(ncol=min(n_seeds, 5))
     figure.tight_layout()
     return figure, axis
 
 
 def plot_pruning_budget(result: MultifidelityResult):
-    """Compare resource consumption and completed/pruned trials."""
+    """Compare requested trees across folds and completed/pruned trials."""
 
     summary = result.summary
     figure, axes = plt.subplots(1, 2, figsize=(11, 4.8))
     axes[0].bar(summary["strategy"], summary["resource_units"])
     axes[0].set(
-        ylabel="Tree-fit resource units",
-        title="Compute consumed",
+        ylabel="Trees requested across CV folds",
+        title="Tree budget (compute proxy)",
     )
     completed = summary["completed_trials"].to_numpy()
     pruned = summary["pruned_trials"].to_numpy()
@@ -148,9 +179,11 @@ def plot_pruning_budget(result: MultifidelityResult):
         label="Pruned",
     )
     axes[1].set(ylabel="Trials", title="Trial outcomes")
-    axes[1].legend()
+    axes[1].yaxis.set_major_locator(MaxNLocator(integer=True))
+    axes[1].set_ylim(0, 1.18 * (completed + pruned).max())
+    axes[1].legend(ncol=2, loc="upper center", frameon=False)
     for axis in axes:
-        axis.grid(axis="y", alpha=0.2)
+        _style_clean_axis(axis, grid_axis="y")
     figure.tight_layout()
     return figure, axes
 
@@ -163,7 +196,7 @@ def plot_pareto_front(result: MultiObjectiveResult):
         result.trials["complexity"],
         result.trials["cv_loss"],
         alpha=0.45,
-        label="Dominated",
+        label="All trials",
     )
     axis.scatter(
         result.pareto["complexity"],
@@ -181,27 +214,43 @@ def plot_pareto_front(result: MultiObjectiveResult):
     )
     axis.set_xscale("log")
     axis.set(
-        xlabel="Model complexity proxy (estimators x leaves, log scale)",
+        xlabel="Complexity proxy: requested trees × leaf limit (log scale)",
         ylabel="CV loss (lower is better)",
-        title="Accuracy/complexity Pareto frontier",
+        title="CV loss and model complexity on the Pareto frontier",
     )
-    axis.grid(alpha=0.2)
+    _style_clean_axis(axis)
     axis.legend()
     figure.tight_layout()
     return figure, axis
 
 
-def _ci95_array(values: np.ndarray) -> float:
+def _ci95_half_width(values: pd.Series) -> float:
     if len(values) < 2:
         return float("nan")
     critical_value = t.ppf(0.975, df=len(values) - 1)
-    return float(critical_value * np.std(values, ddof=1) / np.sqrt(len(values)))
+    return float(critical_value * values.sem())
 
 
-def _style_clean_axis(axis) -> None:
+def _style_clean_axis(axis, *, grid_axis: str = "both") -> None:
     axis.spines["top"].set_visible(False)
     axis.spines["right"].set_visible(False)
-    axis.grid(alpha=0.22)
+    axis.set_axisbelow(True)
+    axis.grid(axis=grid_axis, alpha=0.22)
+
+
+def _panel_title(axis, title: str, detail: str) -> None:
+    axis.set_title(title, fontsize=13, fontweight="bold", color="#0F172A", pad=23)
+    axis.annotate(
+        detail,
+        xy=(0.5, 1),
+        xycoords="axes fraction",
+        xytext=(0, 4),
+        textcoords="offset points",
+        ha="center",
+        va="bottom",
+        color="#475569",
+        fontsize=10,
+    )
 
 
 def plot_llm_pareto_frontier(
@@ -210,7 +259,7 @@ def plot_llm_pareto_frontier(
     method: str = "MOTPE",
     seed: int | None = None,
 ):
-    """Plot CV search trials, holdout Pareto frontier, knee, and Baseline."""
+    """Show simulated CV trials and holdout results for one optimizer and seed."""
 
     selected_seed = result.config.seeds[0] if seed is None else seed
     matching = [
@@ -255,7 +304,7 @@ def plot_llm_pareto_frontier(
         marker="o",
         markersize=6.5,
         zorder=4,
-        label=f"{method} holdout Pareto ({len(frontier)} pts)",
+        label=f"Holdout frontier (n={len(frontier)})",
     )
 
     knee_x = run.knee_holdout_cost
@@ -269,23 +318,8 @@ def plot_llm_pareto_frontier(
         edgecolor="#1E293B",
         linewidth=0.9,
         zorder=6,
-        label="Selected knee (CV -> holdout)",
+        label=f"CV-selected knee on holdout: {knee_y:.1f}% at ${knee_x:.2f}",
     )
-    axis.annotate(
-        f"Knee ({knee_y:.1f}%, ${knee_x:.2f})",
-        (knee_x, knee_y),
-        xytext=(10, -14),
-        textcoords="offset points",
-        fontsize=8.5,
-        fontweight="bold",
-        color="#0F172A",
-    )
-
-    all_x = list(frontier["holdout_cost_per_1k_usd"]) + [knee_x]
-    all_y = list(frontier["holdout_accuracy"] * 100.0) + [knee_y]
-    if not run.trials.empty:
-        all_x.extend(run.trials["cv_cost_per_1k_usd"].tolist())
-        all_y.extend((run.trials["cv_accuracy"] * 100.0).tolist())
 
     if baseline is not None:
         base_x = baseline.knee_holdout_cost
@@ -299,58 +333,32 @@ def plot_llm_pareto_frontier(
             edgecolor="white",
             linewidth=0.8,
             zorder=5,
-            label="Baseline (holdout)",
+            label=f"Baseline on holdout: {base_y:.1f}% at ${base_x:.2f}",
         )
-        axis.annotate(
-            f"Baseline ({base_y:.1f}%, ${base_x:.2f})",
-            (base_x, base_y),
-            xytext=(9, -12),
-            textcoords="offset points",
-            fontsize=8.5,
-            color="#334155",
-        )
-        all_x.append(base_x)
-        all_y.append(base_y)
 
-    x_span = max(max(all_x) - min(all_x), 0.5)
-    y_span = max(max(all_y) - min(all_y), 8.0)
-    axis.set_xlim(max(0.0, min(all_x) - 0.12 * x_span), max(all_x) + 0.18 * x_span)
-    axis.set_ylim(min(all_y) - 0.16 * y_span, max(all_y) + 0.22 * y_span)
-
-    axis.text(
-        0.97,
-        0.05,
-        (
-            f"Holdout HV = {run.holdout_hypervolume:.3f}\n"
-            f"CV HV      = {run.cv_hypervolume:.3f}\n"
-            f"Knee VRAM  = {run.knee_holdout_vram_gib:.1f} GiB"
-        ),
-        transform=axis.transAxes,
-        ha="right",
-        va="bottom",
-        multialignment="left",
-        fontsize=8.5,
-        family="monospace",
-        bbox={
-            "boxstyle": "round,pad=0.4",
-            "facecolor": "#F8FAFC",
-            "edgecolor": "#CBD5E1",
-            "alpha": 0.94,
-        },
+    _panel_title(
+        axis,
+        f"LLM simulation: {method} Pareto frontier (seed {selected_seed})",
+        f"Hypervolume: {run.cv_hypervolume:.3f} on CV, "
+        f"{run.holdout_hypervolume:.3f} on holdout  /  "
+        f"Modeled VRAM at the knee: {run.knee_holdout_vram_gib:.1f} GiB",
     )
-    axis.set(
-        xlabel="Cost per 1k requests (USD, lower is better)",
-        ylabel="Accuracy (%, higher is better)",
-        title=f"LLM Pareto frontier: {method} (seed {selected_seed})",
-    )
+    axis.set(xlabel=_MODELED_COST, ylabel="Expected accuracy (%)")
+    axis.margins(x=0.07, y=0.10)
     _style_clean_axis(axis)
-    axis.legend(loc="upper left", frameon=True, framealpha=0.92, fontsize=8.5)
+    axis.legend(
+        loc="upper center",
+        bbox_to_anchor=(0.5, -0.18),
+        ncol=2,
+        frameon=False,
+        fontsize=9.5,
+    )
     figure.tight_layout()
     return figure, axis
 
 
 def plot_llm_hypervolume_ci(result: LLMParetoBenchmarkResult):
-    """Plot multi-seed holdout Pareto hypervolume means with 95% Student-t CIs."""
+    """Plot simulated holdout hypervolume per seed and, when available, 95% t CIs."""
 
     summary = result.summary.reset_index(drop=True)
     runs = result.runs_frame
@@ -360,7 +368,7 @@ def plot_llm_hypervolume_ci(result: LLMParetoBenchmarkResult):
     y_positions = np.arange(len(summary))
     means = summary["holdout_hv_mean"].to_numpy(dtype=float)
     cis = summary["holdout_hv_ci95"].to_numpy(dtype=float)
-    safe_cis = np.where(np.isfinite(cis), cis, 0.0)
+    has_ci = np.isfinite(cis)
     colors = [
         _METHOD_COLORS.get(method, "#3B82F6")
         for method in summary["method"]
@@ -376,11 +384,11 @@ def plot_llm_hypervolume_ci(result: LLMParetoBenchmarkResult):
         linewidth=0.6,
         zorder=2,
     )
-    if n_seeds > 1:
+    if n_seeds > 1 and has_ci.any():
         axis.errorbar(
-            means,
-            y_positions,
-            xerr=safe_cis,
+            means[has_ci],
+            y_positions[has_ci],
+            xerr=cis[has_ci],
             fmt="none",
             ecolor="#0F172A",
             elinewidth=1.6,
@@ -388,62 +396,50 @@ def plot_llm_hypervolume_ci(result: LLMParetoBenchmarkResult):
             zorder=4,
         )
 
-    max_right = 0.0
     for idx, row in summary.iterrows():
-        method_runs = runs.loc[runs["method"] == row["method"], "holdout_hypervolume"].to_numpy(dtype=float)
-        if len(method_runs) > 1:
-            offsets = np.linspace(-0.14, 0.14, len(method_runs))
-        else:
-            offsets = np.zeros(len(method_runs))
+        method_runs = runs.loc[
+            runs["method"] == row["method"], "holdout_hypervolume"
+        ].to_numpy(dtype=float)
         axis.scatter(
             method_runs,
-            np.full_like(method_runs, float(idx)) + offsets,
-            color="#0F172A",
+            idx + _seed_offsets(len(method_runs)),
+            edgecolor="#0F172A",
             facecolor="white",
             s=28,
             linewidth=1.1,
             zorder=5,
         )
-        right_edge = max(
-            float(row["holdout_hv_mean"]) + float(safe_cis[idx]),
-            float(np.max(method_runs)) if len(method_runs) else 0.0,
-        )
-        max_right = max(max_right, right_edge)
-        label = (
-            f"{row['holdout_hv_mean']:.3f} ± {row['holdout_hv_ci95']:.3f}"
-            if np.isfinite(row["holdout_hv_ci95"])
-            else f"{row['holdout_hv_mean']:.3f}"
-        )
+        label = f"{means[idx]:.3f}"
+        if n_seeds > 1 and has_ci[idx]:
+            label += f" ± {cis[idx]:.3f}"
         axis.text(
-            right_edge + 0.08,
+            1.02,
             idx,
             label,
+            transform=axis.get_yaxis_transform(),
             va="center",
             ha="left",
-            fontsize=8.8,
+            fontsize=10,
             color="#0F172A",
         )
 
-    baseline_rows = summary.loc[summary["method"] == "Baseline", "holdout_hv_mean"]
-    if not baseline_rows.empty:
-        axis.axvline(
-            float(baseline_rows.iloc[0]),
-            color="#475569",
-            linestyle="--",
-            linewidth=1.2,
-            zorder=1,
-            label="Baseline mean HV",
-        )
-
-    axis.set_yticks(y_positions)
-    axis.set_yticklabels(summary["method"])
+    axis.set_yticks(y_positions, summary["method"])
     axis.invert_yaxis()
-    axis.set_xlim(0.0, max_right * 1.24 + 0.2)
-    axis.set(
-        xlabel="Holdout 2D hypervolume (higher is better)",
-        title=f"LLM Pareto hypervolume across {n_seeds} seeds (mean ± 95% CI)",
+    detail = (
+        f"Mean ± 95% Student-t CI across {n_seeds} split seeds, one dot per seed"
+        if n_seeds > 1
+        else f"One split (seed {result.config.seeds[0]})"
     )
-    _style_clean_axis(axis)
+    _panel_title(
+        axis,
+        "LLM simulation: holdout hypervolume (higher is better)",
+        detail,
+    )
+    axis.set_xlabel(
+        f"Hypervolume relative to error {result.config.hv_ref_error:g} "
+        f"and modeled USD {result.config.hv_ref_cost:g} per 1k requests"
+    )
+    _style_clean_axis(axis, grid_axis="x")
     figure.tight_layout()
     return figure, axis
 
@@ -452,148 +448,77 @@ def plot_llm_workload_decomposition(
     workload_df: pd.DataFrame,
     lora_df: pd.DataFrame,
 ):
-    """Decompose workload x reasoning effort and backend x quantization regimes."""
+    """Show the simulator's workload and backend assumptions on selection items."""
 
     figure, axes = plt.subplots(1, 2, figsize=(12.4, 4.8))
+    figure.suptitle(
+        "LLM simulation on selection items",
+        fontsize=15,
+        fontweight="bold",
+        color="#0F172A",
+    )
 
-    # Left panel: Workload x Reasoning Effort.
     left = axes[0]
-    effort_order = ("none", "low", "medium", "high")
-    offset_map = {
-        "short_factual": {
-            "none": (0, 8, "center"),
-            "low": (0, 8, "center"),
-            "medium": (0, 8, "center"),
-            "high": (-8, -14, "center"),
-        },
-        "multi_step_reasoning": {
-            "none": (8, -3, "left"),
-            "low": (8, -4, "left"),
-            "medium": (4, -13, "center"),
-            "high": (-10, 8, "center"),
-        },
-        "domain_adaptation_mcqa": {
-            "none": (0, -14, "center"),
-            "low": (0, -14, "center"),
-            "medium": (0, -14, "center"),
-            "high": (0, -14, "center"),
-        },
-    }
-    for workload in ("short_factual", "multi_step_reasoning", "domain_adaptation_mcqa"):
-        subset = workload_df.loc[workload_df["workload"] == workload].copy()
+    for workload, style in _WORKLOAD_STYLES.items():
+        subset = workload_df.loc[workload_df["workload"] == workload]
         if subset.empty:
             continue
-        subset["_order"] = subset["reasoning_effort"].map(
-            {name: i for i, name in enumerate(effort_order)}
-        )
-        subset = subset.sort_values("_order")
-        style = _WORKLOAD_STYLES[workload]
-        xs = subset["cost_per_1k_usd"].to_numpy(dtype=float)
-        ys = subset["accuracy"].to_numpy(dtype=float) * 100.0
+        subset = subset.set_index("reasoning_effort").reindex(REASONING_EFFORTS)
         left.plot(
-            xs,
-            ys,
-            color=style["color"],
-            marker=style["marker"],
+            subset["cost_per_1k_usd"],
+            subset["accuracy"] * 100.0,
             linewidth=2.2,
             markersize=6.5,
             label=_WORKLOAD_LABELS[workload],
+            **style,
         )
-        for x_val, y_val, effort in zip(xs, ys, subset["reasoning_effort"]):
-            dx, dy, align = offset_map[workload].get(str(effort), (0, 7, "center"))
-            left.annotate(
-                _EFFORT_SHORT.get(str(effort), str(effort)),
-                (x_val, y_val),
-                xytext=(dx, dy),
-                textcoords="offset points",
-                ha=align,
-                fontsize=7.8,
-                color=style["color"],
-            )
 
-    min_x = float(workload_df["cost_per_1k_usd"].min())
-    max_x = float(workload_df["cost_per_1k_usd"].max())
-    min_y = float(workload_df["accuracy"].min() * 100.0)
-    max_y = float(workload_df["accuracy"].max() * 100.0)
-    left.set_xlim(max(0.0, min_x - 0.25), max_x + 0.40)
-    left.set_ylim(min_y - 6.0, max_y + 8.0)
-    left.set(
-        xlabel="Cost per 1k requests (USD, lower is better)",
-        ylabel="Holdout accuracy (%, higher is better)",
-        title="Workload × reasoning effort (Unsloth bf16)",
+    _panel_title(
+        left,
+        "Reasoning effort by workload (Unsloth bf16)",
+        "Effort from left to right: " + " → ".join(REASONING_EFFORTS),
     )
+    left.set(xlabel=_MODELED_COST, ylabel="Expected accuracy (%)")
+    left.margins(x=0.08, y=0.10)
     _style_clean_axis(left)
-    left.legend(loc="lower right", frameon=True, framealpha=0.92, fontsize=8.5)
+    left.legend(loc="lower right", frameon=False, fontsize=9.5)
 
-    # Right panel: Backend x Quantization VRAM + accuracy/cost summary.
     right = axes[1]
-    quant_order = [
-        q for q in ("bf16", "int4_ptq", "int4_qat")
-        if q in set(lora_df["quantization"])
-    ]
+    quant_order = [q for q in QUANTIZATIONS if q in lora_df["quantization"].values]
     x_idx = np.arange(len(quant_order))
-    width = 0.35
-    hf_vals = []
-    unsloth_vals = []
-    tick_labels = []
-    for quant in quant_order:
-        hf_row = lora_df.loc[
-            (lora_df["backend"] == "hf_peft") & (lora_df["quantization"] == quant)
-        ]
-        us_row = lora_df.loc[
-            (lora_df["backend"] == "unsloth") & (lora_df["quantization"] == quant)
-        ]
-        hf_vram = float(hf_row["vram_gib"].iloc[0]) if not hf_row.empty else 0.0
-        us_vram = float(us_row["vram_gib"].iloc[0]) if not us_row.empty else 0.0
-        hf_vals.append(hf_vram)
-        unsloth_vals.append(us_vram)
-        ref_row = us_row if not us_row.empty else hf_row
-        acc_pct = float(ref_row["accuracy"].iloc[0]) * 100.0
-        cost_usd = float(ref_row["cost_per_1k_usd"].iloc[0])
-        tick_labels.append(f"{quant}\n{acc_pct:.1f}% · ${cost_usd:.2f}")
-
-    bars_hf = right.bar(
-        x_idx - width / 2,
-        hf_vals,
-        width=width,
-        color="#64748B",
-        alpha=0.88,
-        edgecolor="#1E293B",
-        linewidth=0.6,
-        label="HF PEFT",
-    )
-    bars_us = right.bar(
-        x_idx + width / 2,
-        unsloth_vals,
-        width=width,
-        color="#059669",
-        alpha=0.88,
-        edgecolor="#1E293B",
-        linewidth=0.6,
-        label="Unsloth (same acc)",
-    )
-    for bar in (*bars_hf, *bars_us):
-        height = bar.get_height()
-        right.text(
-            bar.get_x() + bar.get_width() / 2,
-            height + 1.5,
-            f"{height:.1f}",
-            ha="center",
-            va="bottom",
-            fontsize=8.3,
-            color="#0F172A",
+    width = 0.36
+    for backend, label, color, shift in (
+        ("hf_peft", "HF PEFT", "#64748B", -width / 2),
+        ("unsloth", "Unsloth", "#047857", width / 2),
+    ):
+        subset = lora_df.loc[lora_df["backend"] == backend]
+        if subset.empty:
+            continue
+        subset = subset.set_index("quantization").reindex(quant_order)
+        bars = right.bar(
+            x_idx + shift, subset["vram_gib"], width=width, color=color, label=label
+        )
+        right.bar_label(bars, fmt="%.1f", label_type="center", color="white")
+        right.bar_label(
+            bars,
+            labels=[
+                f"{row.accuracy:.1%}\n${row.cost_per_1k_usd:.2f}"
+                for row in subset.itertuples()
+            ],
+            padding=3,
+            fontsize=9,
         )
 
-    max_vram = max(*hf_vals, *unsloth_vals, 1.0)
-    right.set_ylim(0.0, max_vram * 1.18)
-    right.set_xticks(x_idx)
-    right.set_xticklabels(tick_labels, fontsize=8.8)
-    right.set(
-        ylabel="Peak training VRAM (GiB, lower is better)",
-        title="LoRA backend × quantization (rank=16, low effort)",
+    _panel_title(
+        right,
+        "LoRA backend and quantization (rank 16, low effort)",
+        "Above each bar: expected accuracy and modeled USD per 1k requests",
     )
-    _style_clean_axis(right)
-    right.legend(loc="upper right", frameon=True, framealpha=0.92, fontsize=8.5)
+    right.set_ylabel("Modeled peak training VRAM (GiB)")
+    right.set_xticks(x_idx, quant_order)
+    right.margins(y=0.22)
+    _style_clean_axis(right, grid_axis="y")
+    right.legend(loc="upper right", frameon=False, fontsize=9.5)
 
     figure.tight_layout(w_pad=2.4)
     return figure, axes
@@ -604,133 +529,80 @@ def plot_headline_summary(
     llm_runs: pd.DataFrame,
     llm_pareto: pd.DataFrame,
 ):
-    """Render a two-panel publication summary: Tabular HPO + LLM Pareto frontier."""
+    """Compare measured LightGBM runs with a separate synthetic LLM simulation.
+
+    The frontiers share the split nearest the focus method's median holdout
+    hypervolume. The legend summarizes all splits, not just the example.
+    """
 
     figure, axes = plt.subplots(1, 2, figsize=(12.5, 4.8))
+    left, right = axes
 
-    # --- Left Panel: Tabular HPO Equal-Budget Holdout MSE ---
-    left = axes[0]
-    tab_rows: list[dict[str, float | str]] = []
-    for method, group in tabular_runs.groupby("method", sort=False):
-        vals = group["holdout_loss"].to_numpy(dtype=float)
-        tab_rows.append(
-            {
-                "method": str(method),
-                "mean": float(np.mean(vals)),
-                "min": float(np.min(vals)),
-                "max": float(np.max(vals)),
-            }
-        )
-    tab_summary = pd.DataFrame(tab_rows).sort_values(
-        by="mean",
-        ascending=True,
-        key=lambda col: col,
+    n_tab_seeds = int(tabular_runs["seed"].nunique()) if "seed" in tabular_runs else 1
+    tab_summary = (
+        tabular_runs.groupby("method", sort=False)["holdout_loss"]
+        .agg(["mean", "min", "max"])
+        .reset_index()
     )
-    # Place Baseline at the bottom as a visual reference row.
-    non_base = tab_summary.loc[tab_summary["method"] != "Baseline"]
-    base_df = tab_summary.loc[tab_summary["method"] == "Baseline"]
-    tab_summary = pd.concat([non_base, base_df], ignore_index=True)
-
-    y_pos = np.arange(len(tab_summary))
-    for idx, row in tab_summary.iterrows():
-        method_name = str(row["method"])
-        color = _METHOD_COLORS.get(method_name, "#2563EB")
-        left.hlines(
+    tab_summary["untuned"] = tab_summary["method"] == "Baseline"
+    tab_summary = tab_summary.sort_values(["untuned", "mean"], ignore_index=True)
+    for idx, row in enumerate(tab_summary.itertuples()):
+        color = _METHOD_COLORS.get(row.method, "#2563EB")
+        label = f"{row.mean:,.0f}"
+        if n_tab_seeds > 1:
+            left.hlines(idx, row.min, row.max, color=color, linewidth=4, alpha=0.4)
+            left.scatter([row.min, row.max], [idx, idx], color=color, s=28, zorder=3)
+            label += f"\n({row.min:,.0f}–{row.max:,.0f})"
+        left.scatter(
+            row.mean,
             idx,
-            row["min"],
-            row["max"],
-            color=color,
-            linewidth=4.0,
-            alpha=0.35,
-            zorder=2,
-        )
-        left.scatter(
-            [row["min"], row["max"]],
-            [idx, idx],
-            color=color,
-            s=28,
-            alpha=0.75,
-            zorder=3,
-        )
-        left.scatter(
-            [row["mean"]],
-            [idx],
             color=color,
             edgecolor="#0F172A",
             linewidth=0.8,
             s=78,
             zorder=4,
         )
-
-    if not base_df.empty:
-        base_mean = float(base_df["mean"].iloc[0])
-        left.axvline(
-            base_mean,
-            color="#475569",
-            linestyle="--",
-            linewidth=1.2,
-            zorder=1,
-        )
-        if len(non_base) > 0:
-            left.axhline(
-                len(non_base) - 0.5,
-                color="#CBD5E1",
-                linestyle=":",
-                linewidth=1.0,
-            )
-
-    min_mse = float(tab_summary["min"].min())
-    max_mse = float(tab_summary["max"].max())
-    mse_span = max(max_mse - min_mse, 100.0)
-    for idx, row in tab_summary.iterrows():
         left.text(
-            float(row["max"]) + 0.03 * mse_span,
+            1.03,
             idx,
-            f"{row['mean']:.0f} ({row['min']:.0f}–{row['max']:.0f})",
+            label,
+            transform=left.get_yaxis_transform(),
             va="center",
-            ha="left",
-            fontsize=8.2,
+            fontsize=9.5,
             color="#0F172A",
         )
 
-    n_tab_seeds = int(tabular_runs["seed"].nunique()) if "seed" in tabular_runs else 1
-    left.set_yticks(y_pos)
-    left.set_yticklabels(tab_summary["method"], fontsize=9.0)
-    left.invert_yaxis()
-    left.set_xlim(min_mse - 0.08 * mse_span, max_mse + 0.44 * mse_span)
-    left.set(
-        xlabel=f"Holdout MSE (mean & range across {n_tab_seeds} seeds, lower is better)",
-        title="Tabular HPO: Equal-Budget Holdout MSE (↓)",
+    left.set_yticks(
+        np.arange(len(tab_summary)),
+        tab_summary["method"].replace("Baseline", "Baseline\n(untuned)"),
+    )
+    left.set_ylim(len(tab_summary) - 0.5, -0.5)
+    left.margins(x=0.08)
+    left.xaxis.set_major_locator(MaxNLocator(nbins=5))
+    _panel_title(
+        left,
+        "LightGBM: measured holdout MSE",
+        "Equal trial counts per optimizer, not equal compute",
+    )
+    left.set_xlabel(
+        f"Mean and range across {n_tab_seeds} seeds (lower is better)"
+        if n_tab_seeds > 1
+        else "One split (lower is better)"
     )
     _style_clean_axis(left)
 
-    # --- Right Panel: LLM Decoding / Reasoning / LoRA Pareto Frontier ---
-    right = axes[1]
-    hv_rows: list[dict[str, float | str]] = []
-    for method, group in llm_runs.groupby("method", sort=False):
-        hvs = group["holdout_hypervolume"].to_numpy(dtype=float)
-        hv_rows.append(
-            {
-                "method": str(method),
-                "mean": float(np.mean(hvs)),
-                "ci95": _ci95_array(hvs),
-            }
-        )
-    hv_summary = pd.DataFrame(hv_rows).sort_values(
-        "mean",
-        ascending=False,
-        ignore_index=True,
+    hv_summary = (
+        llm_runs.groupby("method", sort=False)["holdout_hypervolume"]
+        .agg(mean="mean", ci95=_ci95_half_width)
+        .sort_values("mean", ascending=False)
     )
-
-    opt_methods = [m for m in hv_summary["method"] if m != "Baseline"]
-    focus_method = "MOTPE" if "MOTPE" in opt_methods else (opt_methods[0] if opt_methods else "Baseline")
+    opt_methods = [m for m in hv_summary.index if m != "Baseline"]
+    focus_method = (
+        "MOTPE" if "MOTPE" in opt_methods else next(iter(opt_methods), "Baseline")
+    )
     focus_runs = llm_runs.loc[llm_runs["method"] == focus_method]
-    if not focus_runs.empty:
-        median_hv = float(focus_runs["holdout_hypervolume"].median())
-        rep_idx = (focus_runs["holdout_hypervolume"] - median_hv).abs().idxmin()
-        rep_seed = int(focus_runs.loc[rep_idx, "seed"])
-    else:
-        rep_seed = int(llm_runs["seed"].iloc[0])
+    focus_hv = focus_runs.set_index("seed")["holdout_hypervolume"]
+    rep_seed = int((focus_hv - focus_hv.median()).abs().idxmin())
 
     seed_pareto = llm_pareto.loc[llm_pareto["seed"] == rep_seed]
     line_styles = {
@@ -740,37 +612,25 @@ def plot_headline_summary(
         "Random": {"linestyle": ":", "linewidth": 1.5, "marker": "v", "ms": 4.4, "zorder": 2},
     }
 
-    plotted_x: list[float] = []
-    plotted_y: list[float] = []
-    for method in ("MOTPE", "Grid", "NSGA-II", "Random"):
+    for method in opt_methods:
         sub = seed_pareto.loc[seed_pareto["method"] == method].sort_values(
             "holdout_cost_per_1k_usd"
         )
         if sub.empty:
             continue
-        style = line_styles[method]
-        xs = sub["holdout_cost_per_1k_usd"].to_numpy(dtype=float)
-        ys = sub["holdout_accuracy"].to_numpy(dtype=float) * 100.0
         right.plot(
-            xs,
-            ys,
-            color=_METHOD_COLORS[method],
+            sub["holdout_cost_per_1k_usd"],
+            sub["holdout_accuracy"] * 100.0,
+            color=_METHOD_COLORS.get(method),
             label=method,
-            **style,
+            **line_styles.get(method, {"marker": "o"}),
         )
-        plotted_x.extend(xs.tolist())
-        plotted_y.extend(ys.tolist())
 
-    # Plot Baseline and focus-method Knee from llm_runs on rep_seed.
-    base_run = llm_runs.loc[
-        (llm_runs["method"] == "Baseline") & (llm_runs["seed"] == rep_seed)
-    ]
-    if not base_run.empty:
-        bx = float(base_run["knee_holdout_cost"].iloc[0])
-        by = float(base_run["knee_holdout_accuracy"].iloc[0]) * 100.0
+    seed_runs = llm_runs.loc[llm_runs["seed"] == rep_seed].set_index("method")
+    if "Baseline" in seed_runs.index:
         right.scatter(
-            [bx],
-            [by],
+            seed_runs.at["Baseline", "knee_holdout_cost"],
+            seed_runs.at["Baseline", "knee_holdout_accuracy"] * 100.0,
             marker="D",
             s=82,
             color=_METHOD_COLORS["Baseline"],
@@ -779,88 +639,53 @@ def plot_headline_summary(
             zorder=5,
             label="Baseline",
         )
-        right.annotate(
-            f"Baseline ({by:.1f}%)",
-            (bx, by),
-            xytext=(-10, -2),
-            textcoords="offset points",
-            ha="right",
-            va="center",
-            fontsize=8.0,
-            color="#334155",
-        )
-        plotted_x.append(bx)
-        plotted_y.append(by)
 
-    focus_seed_run = llm_runs.loc[
-        (llm_runs["method"] == focus_method) & (llm_runs["seed"] == rep_seed)
-    ]
-    if not focus_seed_run.empty and focus_method != "Baseline":
-        kx = float(focus_seed_run["knee_holdout_cost"].iloc[0])
-        ky = float(focus_seed_run["knee_holdout_accuracy"].iloc[0]) * 100.0
+    # A CV-selected knee need not remain non-dominated on the holdout.
+    if focus_method != "Baseline":
         right.scatter(
-            [kx],
-            [ky],
+            seed_runs.at[focus_method, "knee_holdout_cost"],
+            seed_runs.at[focus_method, "knee_holdout_accuracy"] * 100.0,
             marker="*",
             s=220,
             color="#F59E0B",
             edgecolor="#0F172A",
             linewidth=0.85,
             zorder=6,
-            label=f"{focus_method} knee",
+            label=f"{focus_method} CV knee (seed {rep_seed})",
         )
-        plotted_x.append(kx)
-        plotted_y.append(ky)
 
     n_llm_seeds = int(llm_runs["seed"].nunique())
-    hv_lines = [f"Holdout HV ({n_llm_seeds} seeds, ±95% CI)"]
+    hv_labels = {}
     for row in hv_summary.itertuples():
+        label = f"{row.Index:<8} {row.mean:.3f}"
         if np.isfinite(row.ci95):
-            hv_lines.append(f"{row.method:<8} {row.mean:.2f} ± {row.ci95:.2f}")
-        else:
-            hv_lines.append(f"{row.method:<8} {row.mean:.2f}")
-
-    right.text(
-        0.97,
-        0.04,
-        "\n".join(hv_lines),
-        transform=right.transAxes,
-        ha="right",
-        va="bottom",
-        multialignment="left",
-        fontsize=7.8,
-        family="monospace",
-        bbox={
-            "boxstyle": "round,pad=0.4",
-            "facecolor": "#F8FAFC",
-            "edgecolor": "#CBD5E1",
-            "alpha": 0.94,
-        },
+            label += f" ± {row.ci95:.3f}"
+        hv_labels[row.Index] = label
+    hv_detail = (
+        f"Mean ± 95% CI over {n_llm_seeds} seeds"
+        if n_llm_seeds > 1
+        else f"Seed {rep_seed}"
     )
-
-    if plotted_x and plotted_y:
-        x_lo, x_hi = min(plotted_x), max(plotted_x)
-        y_lo, y_hi = min(plotted_y), max(plotted_y)
-        x_span = max(x_hi - x_lo, 0.6)
-        y_span = max(y_hi - y_lo, 10.0)
-        right.set_xlim(max(0.0, x_lo - 0.12 * x_span), x_hi + 0.18 * x_span)
-        right.set_ylim(y_lo - 0.24 * y_span, y_hi + 0.30 * y_span)
-
-    right.set(
-        xlabel="Holdout cost per 1k requests (USD, lower is better)",
-        ylabel="Holdout accuracy (%, higher is better)",
-        title=f"LLM Decoding / LoRA Pareto Frontier (seed {rep_seed})",
+    seed_label = "representative seed" if n_llm_seeds > 1 else "seed"
+    _panel_title(
+        right,
+        "LLM simulation on synthetic items",
+        f"Holdout Pareto frontiers ({seed_label} {rep_seed})",
     )
+    right.set(xlabel=_MODELED_COST, ylabel="Expected accuracy (%)")
+    right.margins(x=0.08, y=0.10)
     _style_clean_axis(right)
+    handles, labels = right.get_legend_handles_labels()
     right.legend(
-        loc="upper left",
-        ncol=3,
-        frameon=True,
-        framealpha=0.92,
-        fontsize=7.8,
-        columnspacing=0.9,
-        handletextpad=0.4,
+        handles,
+        [hv_labels.get(label, label) for label in labels],
+        title=f"Holdout hypervolume\n{hv_detail}",
+        loc="center left",
+        bbox_to_anchor=(1.01, 0.5),
+        frameon=False,
+        prop={"family": "monospace", "size": 9.5},
+        labelspacing=1.3,
     )
 
-    figure.tight_layout(w_pad=2.6)
+    figure.tight_layout(w_pad=1.5)
     return figure, axes

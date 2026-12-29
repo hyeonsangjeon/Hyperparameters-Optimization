@@ -179,6 +179,8 @@ def test_skill_methodological_coverage() -> None:
     assert "strat" in body_lower
     assert "peft" in body_lower and "unsloth" in body_lower
     assert "bf16" in body_lower and "int4" in body_lower
+    assert "np.hypot" in body and "log1p" in body
+    assert "evaluation_kind=simulated" in body
 
 
 def test_skill_companion_urls_and_cli_commands() -> None:
@@ -187,9 +189,9 @@ def test_skill_companion_urls_and_cli_commands() -> None:
     assert "https://github.com/hyeonsangjeon/tune-shrink-serve" in body
     assert "https://github.com/hyeonsangjeon/when-reasoning-pays-off" in body
 
-    assert "uv run hpo-lab benchmark --mode smoke" in body
-    assert "uv run hpo-lab llm-pareto --mode smoke" in body
-    assert "uv run pytest" in body
+    assert "hpo-lab benchmark --mode smoke" in body
+    assert "hpo-lab llm-pareto --mode smoke" in body
+    assert "uv run --locked --extra dev pytest" in body
 
 
 def test_sdist_includes_skills_directory() -> None:

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, replace
 from time import perf_counter
-from typing import Any, Iterator
+from typing import Any, Callable, Iterator
 
 import numpy as np
 import optuna
@@ -51,6 +51,31 @@ class MultiObjectiveResult:
     holdout_metric: float
     holdout_loss: float
     predict_milliseconds: float
+
+
+def _optimize_fixed_budget(
+    study: optuna.Study,
+    objective: Callable[[optuna.Trial], float | tuple[float, float]],
+    config: ExperimentConfig,
+) -> None:
+    """Count pruned trials against the budget, but never count queued trials."""
+
+    study.optimize(
+        objective,
+        n_trials=config.advanced_trials,
+        timeout=config.timeout_seconds,
+        n_jobs=1,
+        show_progress_bar=False,
+    )
+    finished = study.get_trials(
+        states=(optuna.trial.TrialState.COMPLETE, optuna.trial.TrialState.PRUNED),
+    )
+    if len(finished) != config.advanced_trials:
+        raise RuntimeError(
+            f"Advanced search completed {len(finished)}/{config.advanced_trials} "
+            "trials (including pruned trials). Increase timeout_seconds before "
+            "comparing results."
+        )
 
 
 def _suggest_core_without_resource(
@@ -148,13 +173,7 @@ def run_multifidelity_demo(
                     raise optuna.TrialPruned()
             return last_loss
 
-        study.optimize(
-            objective,
-            n_trials=config.advanced_trials,
-            timeout=config.timeout_seconds,
-            n_jobs=1,
-            show_progress_bar=False,
-        )
+        _optimize_fixed_budget(study, objective, config)
         studies[label] = study
         complete = [
             trial
@@ -176,6 +195,7 @@ def run_multifidelity_demo(
         summaries.append(
             {
                 "strategy": label,
+                "evaluation_kind": "measured",
                 "completed_trials": len(complete),
                 "pruned_trials": sum(
                     trial.state == optuna.trial.TrialState.PRUNED
@@ -192,12 +212,14 @@ def run_multifidelity_demo(
                     float(trial.user_attrs.get("eval_seconds", 0.0))
                     for trial in study.trials
                 ),
+                "timing_basis": "cv_evaluation_sum",
             }
         )
         for trial in study.trials:
             trial_rows.append(
                 {
                     "strategy": label,
+                    "evaluation_kind": "measured",
                     "trial": trial.number + 1,
                     "state": trial.state.name,
                     "last_loss": trial.value,
@@ -237,8 +259,8 @@ def run_conditional_search(
             n_startup_trials=max(2, config.advanced_trials // 4),
         ),
     )
-    study.enqueue_trial({"boosting_type": "gbdt"})
-    study.enqueue_trial({"boosting_type": "dart"})
+    for boosting_type in ("gbdt", "dart")[: config.advanced_trials]:
+        study.enqueue_trial({"boosting_type": boosting_type})
 
     def objective(trial: optuna.Trial) -> float:
         boosting_type = trial.suggest_categorical(
@@ -289,13 +311,7 @@ def run_conditional_search(
         trial.set_user_attr("eval_seconds", elapsed)
         return mean_loss
 
-    study.optimize(
-        objective,
-        n_trials=config.advanced_trials,
-        timeout=config.timeout_seconds,
-        n_jobs=1,
-        show_progress_bar=False,
-    )
+    _optimize_fixed_budget(study, objective, config)
     best_params = dict(study.best_params)
     if best_params["boosting_type"] == "gbdt":
         best_params["subsample_freq"] = 1
@@ -307,6 +323,7 @@ def run_conditional_search(
         [
             {
                 "trial": trial.number + 1,
+                "evaluation_kind": "measured",
                 "cv_loss": trial.value,
                 "state": trial.state.name,
                 **trial.params,
@@ -381,17 +398,12 @@ def run_multiobjective_search(
         trial.set_user_attr("eval_seconds", elapsed)
         return mean_loss, complexity
 
-    study.optimize(
-        objective,
-        n_trials=config.advanced_trials,
-        timeout=config.timeout_seconds,
-        n_jobs=1,
-        show_progress_bar=False,
-    )
+    _optimize_fixed_budget(study, objective, config)
     pareto_numbers = {trial.number for trial in study.best_trials}
     rows = [
         {
             "trial": trial.number + 1,
+            "evaluation_kind": "measured",
             "cv_loss": trial.values[0],
             "complexity": trial.values[1],
             "is_pareto": trial.number in pareto_numbers,
@@ -478,6 +490,7 @@ def run_nested_validation(
         rows.append(
             {
                 "outer_fold": fold,
+                "evaluation_kind": "measured",
                 "baseline_holdout_metric": baseline.holdout_metric,
                 "baseline_holdout_loss": baseline.holdout_loss,
                 "tuned_holdout_metric": tuned.holdout_metric,

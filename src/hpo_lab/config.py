@@ -3,10 +3,23 @@
 from __future__ import annotations
 
 from dataclasses import asdict, dataclass
+import math
 import os
 from typing import Literal
 
 Mode = Literal["smoke", "quick", "full"]
+METHODS = ("Grid", "Random", "TPE", "GP", "CMA-ES")
+
+
+def validate_budget(n_trials: int, cv_folds: int, seeds: tuple[int, ...]) -> None:
+    if type(n_trials) is not int or n_trials < 1:
+        raise ValueError("n_trials must be a positive integer.")
+    if type(cv_folds) is not int or cv_folds < 2:
+        raise ValueError("cv_folds must be an integer of at least 2.")
+    if not seeds or len(seeds) != len(set(seeds)):
+        raise ValueError("Provide at least one seed, with no duplicate seeds.")
+    if any(type(seed) is not int or not 0 <= seed < 2**32 for seed in seeds):
+        raise ValueError("Seeds must be unsigned 32-bit integers.")
 
 
 @dataclass(frozen=True)
@@ -36,6 +49,74 @@ class ExperimentConfig:
     nested_outer_folds: int = 2
     nested_inner_folds: int = 2
     nested_trials: int = 3
+
+    def __post_init__(self) -> None:
+        validate_budget(self.n_trials, self.cv_folds, self.seeds)
+        for key in (
+            "advanced_trials",
+            "nested_trials",
+            "min_resource",
+            "max_resource",
+            "min_max_depth",
+            "max_max_depth",
+            "min_n_estimators",
+            "max_n_estimators",
+        ):
+            value = getattr(self, key)
+            if type(value) is not int or value < 1:
+                raise ValueError(f"{key} must be a positive integer.")
+        for key in (
+            "nested_outer_folds",
+            "nested_inner_folds",
+            "reduction_factor",
+        ):
+            value = getattr(self, key)
+            if type(value) is not int or value < 2:
+                raise ValueError(f"{key} must be an integer of at least 2.")
+        if self.min_resource > self.max_resource:
+            raise ValueError("min_resource cannot exceed max_resource.")
+        if not 0 < self.min_learning_rate <= self.max_learning_rate < math.inf:
+            raise ValueError("Use finite, positive learning_rate bounds in ascending order.")
+        if self.min_max_depth > self.max_max_depth:
+            raise ValueError("min_max_depth cannot exceed max_max_depth.")
+        if self.min_n_estimators > self.max_n_estimators or (
+            self.max_n_estimators - self.min_n_estimators
+        ) % 10:
+            raise ValueError("n_estimators bounds must be ordered and span steps of 10.")
+        if self.timeout_seconds is not None and not 0 < self.timeout_seconds < math.inf:
+            raise ValueError("timeout_seconds must be positive and finite, or None.")
+        if type(self.n_jobs) is not int or self.n_jobs == 0:
+            raise ValueError("n_jobs must be a nonzero integer.")
+
+    def validate_methods(self, methods: tuple[str, ...]) -> None:
+        """Check the methods actually selected, which may override the preset."""
+
+        if len(methods) != len(set(methods)):
+            raise ValueError("Duplicate methods are not allowed.")
+        unknown = set(methods) - set(METHODS)
+        if unknown:
+            raise ValueError(f"Unknown methods: {sorted(unknown)}. Choose {METHODS}.")
+        if "Grid" not in methods:
+            return
+        if self.grid_size != self.n_trials:
+            raise ValueError(
+                f"Grid has {self.grid_size} candidates, "
+                f"but the shared trial budget is {self.n_trials}."
+            )
+        for key, values in self.grid_space.items():
+            if len(values) != len(set(values)):
+                raise ValueError(f"Grid contains duplicate {key} candidates.")
+            low, high = getattr(self, f"min_{key}"), getattr(self, f"max_{key}")
+            if not all(
+                isinstance(v, (int, float)) and low <= v <= high for v in values
+            ):
+                raise ValueError(f"Grid {key} must be within [{low}, {high}].")
+            if key != "learning_rate" and not all(type(v) is int for v in values):
+                raise ValueError(f"Grid {key} candidates must be integers.")
+        if any((n - self.min_n_estimators) % 10 for n in self.grid_n_estimators):
+            raise ValueError(
+                "Grid n_estimators must use steps of 10 from min_n_estimators."
+            )
 
     @classmethod
     def for_mode(cls, mode: Mode = "quick", *, n_jobs: int = 1) -> "ExperimentConfig":
@@ -93,13 +174,7 @@ class ExperimentConfig:
         }
         if mode not in presets:
             raise ValueError(f"Unknown mode {mode!r}; choose smoke, quick, or full.")
-        config = cls(mode=mode, n_jobs=n_jobs, **presets[mode])
-        if config.grid_size != config.n_trials:
-            raise ValueError(
-                f"{mode} grid has {config.grid_size} candidates, "
-                f"but the shared trial budget is {config.n_trials}."
-            )
-        return config
+        return cls(mode=mode, n_jobs=n_jobs, **presets[mode])
 
     @classmethod
     def from_env(cls, default: Mode = "quick") -> "ExperimentConfig":

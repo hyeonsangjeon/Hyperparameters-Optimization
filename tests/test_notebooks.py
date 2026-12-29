@@ -96,11 +96,65 @@ def test_source_regeneration_preserves_current_execution(
     )
 
 
+@pytest.fixture
+def published_example(monkeypatch: pytest.MonkeyPatch) -> nbformat.NotebookNode:
+    specs = [BUILD_MODULE.md("설명", "Intro"), BUILD_MODULE.code("print(42)", "example")]
+    monkeypatch.setitem(BUILD_MODULE.CHAPTERS, "example", ({}, specs))
+    monkeypatch.setattr(BUILD_MODULE, "RUNTIME_INPUTS", ())
+    existing = BUILD_MODULE.build_notebook("en", chapter="example")
+    existing.cells[1].execution_count = 1
+    existing.cells[1].outputs = [nbformat.v4.new_output("stream", text="42\n")]
+    existing.metadata.hpo_lab.execution = {
+        "mode": BUILD_MODULE.EXECUTION_MODE,
+        "outputs_synchronized": True,
+        "runtime_sha256": BUILD_MODULE.runtime_fingerprint(existing),
+    }
+    return existing
+
+
+def test_regeneration_reuses_execution_for_prose_only(
+    published_example: nbformat.NotebookNode,
+) -> None:
+    specs = BUILD_MODULE.CHAPTERS["example"][1]
+    specs[0] = BUILD_MODULE.md("질문", "Question")
+    specs.insert(1, BUILD_MODULE.md("힌트", "Hint"))
+    revised = BUILD_MODULE.build_notebook("en", chapter="example")
+    assert not BUILD_MODULE.source_matches(published_example, revised)
+    BUILD_MODULE.preserve_execution(published_example, revised)
+    assert revised.cells[1].source == "Hint"
+    assert revised.cells[2].execution_count == 1
+    assert revised.cells[2].outputs == published_example.cells[1].outputs
+    assert revised.metadata.hpo_lab.execution == published_example.metadata.hpo_lab.execution
+
+
+@pytest.mark.parametrize("change", ("code", "tags", "notebook_metadata", "runtime"))
+def test_regeneration_drops_incompatible_execution(
+    published_example: nbformat.NotebookNode,
+    change: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    changed = BUILD_MODULE.build_notebook("en", chapter="example")
+    if change == "code":
+        changed.cells[-1].source = "print(43)"
+    elif change == "tags":
+        published_example.cells[-1].metadata.tags = ["skip-execution"]
+    elif change == "notebook_metadata":
+        changed.metadata.kernelspec.name = "another-kernel"
+    else:
+        monkeypatch.setitem(BUILD_MODULE.EXECUTION_ENV, "HPO_N_JOBS", "2")
+
+    BUILD_MODULE.preserve_execution(published_example, changed)
+    assert changed.cells[-1].outputs == []
+    assert changed.cells[-1].execution_count is None
+    assert "execution" not in changed.metadata.hpo_lab
+
+
 @pytest.mark.parametrize("chapter", ("core", "llm_pareto"))
 def test_execution_fingerprint_covers_cell_metadata(chapter: str) -> None:
     original = BUILD_MODULE.build_notebook("ko", chapter=chapter)
     changed = deepcopy(original)
-    changed.cells[2].metadata["tags"] = ["skip-execution"]
+    first_code = next(cell for cell in changed.cells if cell.cell_type == "code")
+    first_code.metadata["tags"] = ["skip-execution"]
 
     assert (
         BUILD_MODULE.runtime_fingerprint(original)

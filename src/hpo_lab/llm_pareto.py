@@ -1,8 +1,9 @@
-"""Deterministic item-level offline Pareto benchmark for LLM decoding, reasoning, and LoRA.
+"""Offline Pareto search over a synthetic LLM simulator.
 
-This module models a self-contained, CPU-only, zero-leakage multi-objective HPO
-benchmark comparing Grid, Random, NSGA-II, and MOTPE under identical evaluation
-budgets and stratified train/holdout cohort splits.
+No model is trained or queried. Accuracy is expected correctness, not a tally
+of observed answers. Cost, VRAM, latency and hidden tokens are assumptions,
+not a bill or hardware measurements. ``search_seconds`` and ``eval_seconds``
+measure local execution time.
 """
 
 from __future__ import annotations
@@ -10,10 +11,11 @@ from __future__ import annotations
 from dataclasses import asdict, dataclass, field, replace
 import hashlib
 import json
+from numbers import Real
 import os
 from pathlib import Path
 from time import perf_counter
-from typing import Any, Iterable
+from typing import Any, ClassVar, Iterable
 
 import numpy as np
 import optuna
@@ -21,7 +23,8 @@ import pandas as pd
 from scipy.stats import t
 from sklearn.model_selection import StratifiedKFold, train_test_split
 
-from hpo_lab.config import Mode
+from hpo_lab.config import Mode, validate_budget
+from hpo_lab.provenance import write_environment
 
 LLM_METHODS = ("Grid", "Random", "NSGA-II", "MOTPE")
 WORKLOADS = ("short_factual", "multi_step_reasoning", "domain_adaptation_mcqa")
@@ -124,6 +127,17 @@ class LLMParetoConfig:
     min_top_p: float = 0.6
     max_top_p: float = 1.0
 
+    def __post_init__(self) -> None:
+        validate_budget(self.n_trials, self.cv_folds, self.seeds)
+        if not 0 < self.test_size < 1:
+            raise ValueError("test_size must be a fraction between 0 and 1.")
+        if not 0 < self.min_learning_rate <= self.max_learning_rate < np.inf:
+            raise ValueError("Use finite, positive learning_rate bounds in ascending order.")
+        if not 0 <= self.min_temperature <= self.max_temperature <= 2:
+            raise ValueError("temperature bounds must be ordered and within [0, 2].")
+        if not 0 < self.min_top_p <= self.max_top_p <= 1:
+            raise ValueError("top_p bounds must be ordered and within (0, 1].")
+
     @classmethod
     def for_mode(cls, mode: Mode = "quick") -> "LLMParetoConfig":
         """Return a budget preset whose Grid size equals n_trials exactly."""
@@ -177,11 +191,7 @@ class LLMParetoConfig:
                 f"Unknown mode {mode!r}; choose smoke, quick, or full."
             )
         config = cls(mode=mode, **presets[mode])
-        if config.grid_size != config.n_trials:
-            raise ValueError(
-                f"{mode} grid has {config.grid_size} candidates, "
-                f"but the shared trial budget is {config.n_trials}."
-            )
+        config.validate_grid()
         return config
 
     @classmethod
@@ -213,22 +223,61 @@ class LLMParetoConfig:
             size *= len(values)
         return size
 
+    def validate_grid(self) -> None:
+        """Check Grid's budget and points before Optuna samples them."""
+
+        choices = {
+            "backend": BACKENDS,
+            "lora_rank": LORA_RANKS,
+            "lora_alpha_ratio": LORA_ALPHA_RATIOS,
+            "quantization": QUANTIZATIONS,
+            "reasoning_effort": REASONING_EFFORTS,
+        }
+        bounds = {
+            "learning_rate": (self.min_learning_rate, self.max_learning_rate),
+            "temperature": (self.min_temperature, self.max_temperature),
+            "top_p": (self.min_top_p, self.max_top_p),
+        }
+        for name, values in self.grid_space.items():
+            for value in values:
+                if name in choices:
+                    valid = value in choices[name]
+                else:
+                    low, high = bounds[name]
+                    valid = (
+                        isinstance(value, Real)
+                        and np.isfinite(value)
+                        and low <= value <= high
+                    )
+                if isinstance(value, bool) or not valid:
+                    raise ValueError(
+                        f"Grid {name}={value!r} is outside the search space."
+                    )
+            if not values or len(values) != len(set(values)):
+                raise ValueError(f"Grid {name} needs distinct, nonempty choices.")
+        if self.grid_size != self.n_trials:
+            raise ValueError(
+                f"Grid space has {self.grid_size} candidates, "
+                f"but n_trials is {self.n_trials}."
+            )
+
     def as_dict(self) -> dict[str, Any]:
         return asdict(self)
 
 
 @dataclass(frozen=True)
 class LLMTaskCohort:
-    """Deterministic item-level evaluation cohort stratified across workloads."""
+    """Synthetic item features with a generation seed distinct from split seeds."""
 
     name: str
     items: pd.DataFrame
     digest: str
+    cohort_seed: int | None = None
 
 
 @dataclass(frozen=True)
 class LLMCohortSplit:
-    """Stratified train/holdout item split with disjoint item IDs."""
+    """Disjoint selection (``train_items``) and holdout items by workload."""
 
     train_items: pd.DataFrame
     holdout_items: pd.DataFrame
@@ -237,8 +286,10 @@ class LLMCohortSplit:
 
 @dataclass
 class LLMParetoRun:
-    """Results for one optimizer (or Baseline) on a single cohort split seed."""
+    """Simulated scores and measured search time for one method and split."""
 
+    evaluation_kind: ClassVar[str] = "simulated"
+    knee_rule: ClassVar[str] = "minmax_cv_error_cost_euclidean_to_ideal"
     method: str
     seed: int
     n_trials: int
@@ -248,6 +299,7 @@ class LLMParetoRun:
     holdout_hypervolume: float
     cv_pareto_size: int
     holdout_pareto_size: int
+    knee_trial: int
     knee_params: dict[str, Any]
     knee_cv_error: float
     knee_cv_cost: float
@@ -267,6 +319,7 @@ class LLMParetoRun:
         return {
             "method": self.method,
             "seed": self.seed,
+            "evaluation_kind": self.evaluation_kind,
             "n_trials": self.n_trials,
             "cv_eval_count": self.cv_eval_count,
             "holdout_eval_count": self.holdout_eval_count,
@@ -274,6 +327,8 @@ class LLMParetoRun:
             "holdout_hypervolume": self.holdout_hypervolume,
             "cv_pareto_size": self.cv_pareto_size,
             "holdout_pareto_size": self.holdout_pareto_size,
+            "knee_trial": self.knee_trial,
+            "knee_rule": self.knee_rule,
             "knee_cv_error": self.knee_cv_error,
             "knee_cv_cost": self.knee_cv_cost,
             "knee_holdout_error": self.knee_holdout_error,
@@ -291,7 +346,7 @@ class LLMParetoRun:
 
 @dataclass
 class LLMParetoBenchmarkResult:
-    """Multi-seed equal-budget LLM Pareto benchmark output."""
+    """Multi-seed simulator results matched on CV evaluation count, not compute."""
 
     cohort: LLMTaskCohort
     config: LLMParetoConfig
@@ -327,6 +382,7 @@ class LLMParetoBenchmarkResult:
             rows.append(
                 {
                     "method": method,
+                    "evaluation_kind": LLMParetoRun.evaluation_kind,
                     "runs": len(group),
                     "cv_hv_mean": float(group["cv_hypervolume"].mean()),
                     "cv_hv_ci95": _ci95(group["cv_hypervolume"]),
@@ -396,6 +452,9 @@ class LLMParetoBenchmarkResult:
         manifest = {
             "cohort": {
                 "name": self.cohort.name,
+                "cohort_seed": self.cohort.cohort_seed,
+                "evaluation_kind": LLMParetoRun.evaluation_kind,
+                "scoring_kind": "expected_correctness",
                 "n_items": len(self.cohort.items),
                 "workloads": list(WORKLOADS),
                 "digest": self.cohort.digest,
@@ -415,6 +474,7 @@ class LLMParetoBenchmarkResult:
             json.dumps(knee_params, indent=2, sort_keys=True),
             encoding="utf-8",
         )
+        write_environment(output_path)
         return output_path
 
 
@@ -422,7 +482,7 @@ def load_llm_cohort(
     n_items: int = 360,
     cohort_seed: int = 2026,
 ) -> LLMTaskCohort:
-    """Generate a deterministic item cohort balanced across the 3 LLM workloads."""
+    """Generate synthetic features balanced across the three LLM workloads."""
 
     n_workloads = len(WORKLOADS)
     if n_items < n_workloads or n_items % n_workloads != 0:
@@ -507,6 +567,7 @@ def load_llm_cohort(
         name="LLM decoding, reasoning effort, and LoRA cohort",
         items=items,
         digest=digest,
+        cohort_seed=cohort_seed,
     )
 
 
@@ -516,7 +577,7 @@ def split_llm_cohort(
     seed: int,
     test_size: float = 0.2,
 ) -> LLMCohortSplit:
-    """Create a deterministic stratified train/holdout split on workload."""
+    """Split selection and holdout items deterministically by workload."""
 
     train_items, holdout_items = train_test_split(
         cohort.items,
@@ -536,12 +597,11 @@ def evaluate_llm_items(
     items: pd.DataFrame,
     params: dict[str, Any],
 ) -> dict[str, float]:
-    """Pure, deterministic item-level evaluator with zero global state.
+    """Estimate expected correctness and resource use without running an LLM.
 
-    Models realistic offline trade-offs across workload x reasoning effort,
-    LoRA capacity/LR interactions, decoding temperature/top-p, backend memory
-    and amortized training compute (HF PEFT vs Unsloth), and quantization
-    (bf16 vs int4 PTQ vs int4 QAT).
+    Accuracy averages item probabilities. Cost models serving and amortized
+    training in USD per 1,000 requests. Latency (p95 in ms), memory (GiB) and
+    hidden token share also come from formulas, not observed usage.
     """
 
     if items.empty:
@@ -692,13 +752,13 @@ def evaluate_llm_items(
     }[quantization]
     logits += quant_delta * (0.85 + 0.30 * difficulty)
 
-    # Backend (hf_peft vs unsloth) maintains exact accuracy parity.
+    # The simulator assumes equal accuracy across backends.
     clipped_logits = np.clip(logits, -12.0, 12.0)
     p_correct = 1.0 / (1.0 + np.exp(-clipped_logits))
     error_rate = float(np.mean(1.0 - p_correct))
     accuracy = 1.0 - error_rate
 
-    # Token billing, serving cost, amortized training cost, latency, and VRAM.
+    # Assumed token usage, serving and training costs, latency, and VRAM.
     hidden_tokens = _EFFORT_HIDDEN_TOKENS[effort] * (
         0.90 + 0.25 * reasoning_depth
     )
@@ -751,7 +811,11 @@ def evaluate_llm_cv(
     seed: int,
     cv_folds: int,
 ) -> dict[str, float]:
-    """Evaluate one configuration using deterministic stratified CV on train_items."""
+    """Average simulator estimates over workload-stratified scoring batches.
+
+    Each selection item in ``train_items`` is scored once. No fold trains a
+    model; the reported standard deviations describe variation across batches.
+    """
 
     splitter = StratifiedKFold(
         n_splits=cv_folds,
@@ -858,7 +922,10 @@ def select_pareto_knee(
     error_col: str,
     cost_col: str,
 ) -> int:
-    """Return positional index of the Pareto knee closest to normalized (0, 0)."""
+    """Minimize Euclidean distance to (0, 0) after min-max scaling each axis.
+
+    A constant axis contributes zero. Return the first closest row's position.
+    """
 
     if pareto_df.empty:
         raise ValueError("pareto_df must not be empty.")
@@ -904,6 +971,7 @@ def run_llm_baseline(
     cv_row = {
         "method": "Baseline",
         "seed": seed,
+        "evaluation_kind": LLMParetoRun.evaluation_kind,
         "trial": 1,
         "cv_error_rate": cv_metrics["error_rate"],
         "cv_accuracy": cv_metrics["accuracy"],
@@ -914,12 +982,14 @@ def run_llm_baseline(
         "cv_vram_gib": cv_metrics["vram_gib"],
         "cv_hidden_token_share": cv_metrics["hidden_token_share"],
         "is_cv_pareto": True,
+        "is_knee": True,
         "eval_seconds": search_seconds,
         **BASELINE_PARAMS,
     }
     holdout_row = {
         "method": "Baseline",
         "seed": seed,
+        "evaluation_kind": LLMParetoRun.evaluation_kind,
         "trial": 1,
         "cv_error_rate": cv_metrics["error_rate"],
         "cv_accuracy": cv_metrics["accuracy"],
@@ -944,6 +1014,7 @@ def run_llm_baseline(
         holdout_hypervolume=holdout_hv,
         cv_pareto_size=1,
         holdout_pareto_size=1,
+        knee_trial=1,
         knee_params=dict(BASELINE_PARAMS),
         knee_cv_error=cv_metrics["error_rate"],
         knee_cv_cost=cv_metrics["cost_per_1k_usd"],
@@ -968,17 +1039,18 @@ def run_llm_pareto_search(
     *,
     seed: int,
 ) -> LLMParetoRun:
-    """Run one multi-objective search strictly on CV, then score its frontier on holdout."""
+    """Select the knee on CV, then score each distinct CV Pareto candidate once.
+
+    The holdout frontier contains only non-dominated points. A knee dominated
+    on holdout is still identified by ``knee_trial`` and the trial history.
+    """
 
     if method not in LLM_METHODS:
         raise ValueError(
             f"Unknown method {method!r}; choose one of {LLM_METHODS}."
         )
-    if method == "Grid" and config.grid_size != config.n_trials:
-        raise ValueError(
-            f"Grid space has {config.grid_size} candidates, "
-            f"but n_trials is {config.n_trials}."
-        )
+    if method == "Grid":
+        config.validate_grid()
 
     optuna.logging.set_verbosity(optuna.logging.WARNING)
     sampler = _make_llm_sampler(method, config, seed)
@@ -1037,6 +1109,7 @@ def run_llm_pareto_search(
             {
                 "method": method,
                 "seed": seed,
+                "evaluation_kind": LLMParetoRun.evaluation_kind,
                 "trial": trial_number,
                 "cv_error_rate": float(trial.values[0]),
                 "cv_accuracy": float(trial.user_attrs["cv_accuracy"]),
@@ -1083,6 +1156,8 @@ def run_llm_pareto_search(
     knee_cv_row = cv_pareto.iloc[knee_pos]
     knee_trial = int(knee_cv_row["trial"])
     knee_params = _extract_params(knee_cv_row)
+    trials_df["is_knee"] = trials_df["trial"] == knee_trial
+    cv_pareto["is_knee"] = cv_pareto["trial"] == knee_trial
 
     # Evaluate each unique CV-Pareto configuration ONCE on holdout_items.
     holdout_cache: dict[str, dict[str, float]] = {}
@@ -1100,6 +1175,7 @@ def run_llm_pareto_search(
             {
                 "method": method,
                 "seed": seed,
+                "evaluation_kind": LLMParetoRun.evaluation_kind,
                 "trial": int(row["trial"]),
                 "cv_error_rate": float(row["cv_error_rate"]),
                 "cv_accuracy": float(row["cv_accuracy"]),
@@ -1113,7 +1189,7 @@ def run_llm_pareto_search(
                     holdout_metrics["hidden_token_share"]
                 ),
                 "is_holdout_pareto": False,
-                "is_knee": int(row["trial"]) == knee_trial,
+                "is_knee": bool(row["is_knee"]),
                 **row_params,
             }
         )
@@ -1147,6 +1223,7 @@ def run_llm_pareto_search(
         holdout_hypervolume=holdout_hv,
         cv_pareto_size=len(cv_pareto),
         holdout_pareto_size=len(holdout_pareto),
+        knee_trial=knee_trial,
         knee_params=knee_params,
         knee_cv_error=float(knee_cv_row["cv_error_rate"]),
         knee_cv_cost=float(knee_cv_row["cv_cost_per_1k_usd"]),
@@ -1169,7 +1246,7 @@ def run_llm_pareto_benchmark(
     *,
     methods: Iterable[str] | None = None,
 ) -> LLMParetoBenchmarkResult:
-    """Run Baseline and multi-objective optimizers over identical splits and budgets."""
+    """Compare optimizers using the same splits and number of scoring batches."""
 
     optuna.logging.set_verbosity(optuna.logging.WARNING)
     selected_methods = config.methods if methods is None else tuple(methods)
@@ -1180,6 +1257,8 @@ def run_llm_pareto_benchmark(
     unknown = set(selected_methods) - set(LLM_METHODS)
     if unknown:
         raise ValueError(f"Unknown methods: {sorted(unknown)}")
+    if "Grid" in selected_methods:
+        config.validate_grid()
 
     effective_config = replace(config, methods=selected_methods)
     cohort = load_llm_cohort(n_items=effective_config.n_items)
@@ -1211,10 +1290,11 @@ def analyze_llm_regimes(
     cohort: LLMTaskCohort,
     *,
     seed: int = 42,
+    test_size: float = 0.2,
 ) -> tuple[pd.DataFrame, pd.DataFrame]:
-    """Decompose workload x reasoning effort and backend x quantization on holdout."""
+    """Explore the simulator's workload and backend assumptions on selection items."""
 
-    holdout = split_llm_cohort(cohort, seed=seed).holdout_items
+    selection = split_llm_cohort(cohort, seed=seed, test_size=test_size).train_items
 
     workload_rows: list[dict[str, Any]] = []
     fixed_lora = {
@@ -1227,7 +1307,7 @@ def analyze_llm_regimes(
         "top_p": 0.95,
     }
     for workload in WORKLOADS:
-        subset = holdout.loc[holdout["workload"] == workload]
+        subset = selection.loc[selection["workload"] == workload]
         for effort in REASONING_EFFORTS:
             metrics = evaluate_llm_items(
                 subset,
@@ -1257,7 +1337,7 @@ def analyze_llm_regimes(
     for backend in BACKENDS:
         for quantization in QUANTIZATIONS:
             metrics = evaluate_llm_items(
-                holdout,
+                selection,
                 {
                     **fixed_decoding,
                     "backend": backend,
@@ -1393,7 +1473,7 @@ def _extract_params(row: pd.Series) -> dict[str, Any]:
 
 
 def _cohort_digest(items: pd.DataFrame) -> str:
-    payload = items.to_csv(index=False, float_format="%.6f")
+    payload = items.to_csv(index=False, float_format="%.6f", lineterminator="\n")
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
 

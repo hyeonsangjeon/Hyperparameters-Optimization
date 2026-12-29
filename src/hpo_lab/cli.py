@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import argparse
+from datetime import datetime, timezone
 from pathlib import Path
+from tempfile import mkdtemp
 
 import matplotlib.pyplot as plt
 
@@ -26,7 +28,7 @@ from hpo_lab.search import available_methods, run_benchmark
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="hpo-lab",
-        description="Run a fair, reproducible HPO benchmark.",
+        description="Fit LightGBM models (benchmark) or score a synthetic LLM simulator (llm-pareto).",
     )
     parser.add_argument(
         "command",
@@ -42,8 +44,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--dataset",
         choices=("diabetes", "breast_cancer"),
-        default="diabetes",
-        help="Dataset for the tabular benchmark command.",
+        help="Tabular dataset (default: diabetes).",
     )
     parser.add_argument(
         "--method",
@@ -55,16 +56,12 @@ def build_parser() -> argparse.ArgumentParser:
             f"LLM Pareto: {', '.join(LLM_METHODS)}."
         ),
     )
-    parser.add_argument("--n-jobs", type=int, default=1)
+    parser.add_argument("--n-jobs", type=int, help="Parallel tabular CV jobs (default: 1).")
     parser.add_argument(
         "--output-dir",
         type=Path,
         default=None,
-        help=(
-            "Directory for saved CSV/JSON/PNG artifacts "
-            "(default: artifacts/latest for benchmark, "
-            "artifacts/llm-pareto for llm-pareto)."
-        ),
+        help="Write to this directory instead of a new run under artifacts/<command>/.",
     )
     return parser
 
@@ -87,19 +84,25 @@ def _validate_methods(
         )
 
 
+def _output_directory(args: argparse.Namespace) -> Path:
+    if args.output_dir is not None:
+        return args.output_dir
+    parent = Path("artifacts") / args.command
+    parent.mkdir(parents=True, exist_ok=True)
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    return Path(mkdtemp(prefix=f"{args.mode}-{stamp}-", dir=parent))
+
+
 def _run_tabular_command(args: argparse.Namespace) -> int:
-    output_target = (
-        Path("artifacts/latest")
-        if args.output_dir is None
-        else args.output_dir
+    config = ExperimentConfig.for_mode(
+        args.mode, n_jobs=args.n_jobs if args.n_jobs is not None else 1
     )
-    config = ExperimentConfig.for_mode(args.mode, n_jobs=args.n_jobs)
     result = run_benchmark(
         config,
-        dataset_name=args.dataset,
+        dataset_name=args.dataset or "diabetes",
         methods=args.methods,
     )
-    output_dir = result.save(output_target)
+    output_dir = result.save(_output_directory(args))
     for name, plotter in (
         ("convergence.png", plot_convergence),
         ("quality-vs-time.png", plot_quality_vs_time),
@@ -118,14 +121,9 @@ def _run_tabular_command(args: argparse.Namespace) -> int:
 
 
 def _run_llm_pareto_command(args: argparse.Namespace) -> int:
-    output_target = (
-        Path("artifacts/llm-pareto")
-        if args.output_dir is None
-        else args.output_dir
-    )
     config = LLMParetoConfig.for_mode(args.mode)
     result = run_llm_pareto_benchmark(config, methods=args.methods)
-    output_dir = result.save(output_target)
+    output_dir = result.save(_output_directory(args))
 
     frontier_method = (
         "MOTPE"
@@ -160,8 +158,12 @@ def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
     if args.command == "llm-pareto":
+        if args.dataset is not None or args.n_jobs is not None:
+            parser.error("--dataset and --n-jobs apply only to the tabular benchmark")
         _validate_methods(parser, args.methods, LLM_METHODS, "llm-pareto")
         return _run_llm_pareto_command(args)
+    if args.n_jobs == 0:
+        parser.error("--n-jobs cannot be zero")
     _validate_methods(parser, args.methods, available_methods(), "benchmark")
     return _run_tabular_command(args)
 

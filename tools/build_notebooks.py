@@ -4,7 +4,7 @@
 from __future__ import annotations
 
 import argparse
-from copy import deepcopy
+from copy import copy, deepcopy
 from dataclasses import dataclass
 import hashlib
 import json
@@ -61,92 +61,74 @@ def code(source: str, *tags: str) -> CellSpec:
 CELLS = [
     md(
         """
-        <div align="center">
-          <img src="pic/hyperparameteroptimization.png" alt="Hyperparameter Optimization" width="360"/>
-          <h1>하이퍼파라미터 최적화: 신뢰할 수 있는 실험 설계</h1>
-          <p><strong>Grid · Random · TPE · Gaussian Process · CMA-ES · Hyperband · Multi-objective</strong></p>
-        </div>
+        # 1장. 하이퍼파라미터는 어떻게 고를까요?
 
-        > 이 노트북은 알고리즘의 순위를 선언하지 않습니다. 같은 데이터, 같은 탐색 범위,
-        > 같은 검증 분할과 계산 예산에서 각 방법의 **품질·속도·안정성**을 직접 측정합니다.
+        LightGBM은 데이터를 보고 결정 트리의 가지를 나눌 기준값을 정합니다. 이렇게
+        모델이 학습하는 값이 **모델 파라미터**입니다. 반면 트리를 얼마나 깊게 키울지,
+        새 트리 하나가 예측값을 얼마나 바꿀지(학습률)는 학습 전에 정합니다. 이런
+        **하이퍼파라미터**를 여러 가지로 조합해 시험하고 하나를 고르는 과정이
+        하이퍼파라미터 최적화(HPO)입니다.
 
-        [English notebook](HyperParameterInspect_EN.ipynb) ·
-        [Chapter 2: LLM Pareto 탐색](LLMParetoSearch.ipynb) ·
-        [Agent Skill (`SKILL.md`)](skills/hpo-experiment-design/SKILL.md) ·
-        [한국어 README](README_KR.md) · [Project README](README.md)
-
-        **GitHub 미리보기에는 `quick` 모드로 실행한 표와 차트가 포함되어 있습니다.**
-        직접 실행하면 현재 환경의 결과로 갱신됩니다.
+        GitHub에서는 `quick` 실행 결과를 보며 따라오세요. 직접 실행할 때는 첫 셀부터
+        순서대로 실행하세요. [설치 안내](README_KR.md) | [English](HyperParameterInspect_EN.ipynb)
+        | [2장. LLM 시뮬레이션](LLMParetoSearch.ipynb)
         """,
         """
-        <div align="center">
-          <img src="pic/hyperparameteroptimization.png" alt="Hyperparameter Optimization" width="360"/>
-          <h1>Hyperparameter Optimization: Designing Trustworthy Experiments</h1>
-          <p><strong>Grid · Random · TPE · Gaussian Process · CMA-ES · Hyperband · Multi-objective</strong></p>
-        </div>
+        # Chapter 1. How do you choose a hyperparameter?
 
-        > This notebook does not declare a universal winner. It measures **quality, cost,
-        > and stability** under the same data, search bounds, validation splits, and
-        > compute budget.
+        LightGBM learns a threshold for each split in a decision tree. That
+        threshold is a **model parameter**. Before training, you decide how deep
+        the trees may grow and how much each new tree adjusts the prediction
+        (the learning rate). Trying combinations of these **hyperparameters**
+        and choosing one is called hyperparameter optimization (HPO).
 
-        [한국어 노트북](HyperParameterInspect.ipynb) ·
-        [Chapter 2: LLM Pareto Search](LLMParetoSearch_EN.ipynb) ·
-        [Agent Skill (`SKILL.md`)](skills/hpo-experiment-design/SKILL.md) ·
-        [한국어 README](README_KR.md) · [Project README](README.md)
-
-        **The GitHub preview includes tables and charts executed in `quick` mode.**
-        Running the notebook replaces them with results from your environment.
+        Follow the saved `quick` run on GitHub or run the cells in order.
+        [Setup](README.md) | [한국어](HyperParameterInspect.ipynb)
+        | [Chapter 2. LLM simulation](LLMParetoSearch_EN.ipynb)
         """,
     ),
     md(
         """
-        ## 이 노트북에서 배우는 것
+        ## 1. 학습률은 작을수록 좋을까요?
 
-        1. **알고리즘과 프레임워크를 구분**합니다.
-           - Grid, Random, TPE, GP, CMA-ES는 탐색 전략입니다.
-           - Optuna와 Hyperopt는 전략을 실행하는 프레임워크입니다.
-           - Hyperband와 Pruning은 제한된 자원을 배분하는 전략입니다.
-        2. 후보 수뿐 아니라 **model fit 수와 실제 시간**까지 함께 비교합니다.
-        3. 테스트 세트를 튜닝에 재사용하지 않고, 여러 seed와 95% 신뢰구간으로 변동성을 봅니다.
-        4. 조건부 탐색공간, 실제 조기 종료, Nested CV, Pareto 최적화를 실행합니다.
-        5. SQLite 재개, CSV/JSON 내보내기, CLI와 CI까지 실무 흐름을 연결합니다.
+        scikit-learn의 당뇨병 데이터로 1년 뒤 질병 진행 정도를 예측해 봅시다.
+        탐색을 시작하기 전에 세 가지를 정합니다.
 
-        ### 실행 순서
+        | 질문 | 이번 실험에서 정한 것 |
+        |---|---|
+        | 무엇을 바꿀까요? **탐색 공간** | 학습률, 트리의 최대 깊이, 요청할 트리 수 |
+        | 어떤 값이 더 좋을까요? **목적함수** | 검증 데이터에서 예측 오차를 제곱해 평균한 값(평균제곱오차, MSE)이 작을수록 좋습니다. |
+        | 몇 번 시도할까요? **예산** | 한 조합을 평가하는 일이 **trial**입니다. `quick`에서는 시드 하나당 각 방법으로 12번 시도합니다. |
 
-        **설정 → 공정한 기본 비교 → 탐색공간 설계 → Multi-fidelity →
-        Nested CV → Multi-objective → 운영·재현성**
+        **검증 데이터**로 후보를 고릅니다. 따로 떼어 둔 **홀드아웃**은 선택을 끝낸 뒤
+        새 데이터에서 오차가 얼마나 나는지 확인하는 데만 씁니다.
         """,
         """
-        ## What you will learn
+        ## 1. Does a smaller learning rate always help?
 
-        1. **Separate algorithms from frameworks.**
-           - Grid, Random, TPE, GP, and CMA-ES are search strategies.
-           - Optuna and Hyperopt are frameworks that execute strategies.
-           - Hyperband and pruning allocate limited resources.
-        2. Compare candidate count, **model-fit count, and wall-clock time** together.
-        3. Keep the test split out of tuning and expose variance with multiple seeds
-           and 95% confidence intervals.
-        4. Run conditional spaces, real early stopping, nested CV, and Pareto optimization.
-        5. Connect the lesson to SQLite resume, CSV/JSON export, CLI, and CI.
+        Let's predict disease progression one year later on scikit-learn's
+        diabetes dataset. Before you start a search, answer three questions.
 
-        ### Learning path
+        | Question | Our choice |
+        |---|---|
+        | What can change? **Search space** | Learning rate, maximum tree depth and requested number of trees. |
+        | What makes a prediction better? **Objective** | Square each prediction error on validation data and take the mean. Lower mean squared error (MSE) is better. |
+        | How many attempts? **Budget** | Evaluating one combination is a **trial**. In `quick`, each search method gets 12 trials per seed. |
 
-        **Setup → fair benchmark → search-space design → multi-fidelity →
-        nested CV → multi-objective → operations and reproducibility**
+        Use **validation data** to choose a candidate. Set aside a **holdout**
+        to check how well that choice works on new data after selection is over.
         """,
     ),
     code(
         """
         from dataclasses import replace
         import importlib.metadata as metadata
-        import os
         from pathlib import Path
         import platform
 
         from IPython import get_ipython
         from IPython.display import Markdown, display
         import matplotlib.pyplot as plt
-        import numpy as np
         import optuna
         import pandas as pd
 
@@ -189,243 +171,293 @@ CELLS = [
     ),
     md(
         """
-        ## 1. 실행 모드와 실험 계약
+        ### `quick`에서 후보 한 개를 세 번 학습하는 이유
 
-        | 모드 | 용도 | 기본 특성 |
-        |---|---|---|
-        | `smoke` | CI와 설치 확인 | 최소 trial, 가장 빠름 |
-        | `quick` | 기본 학습 모드 | 모든 핵심 탐색기와 2개 seed |
-        | `full` | 심층 분석 | 더 많은 trial·fold·seed |
+        먼저 시드(seed) 42로 데이터를 섞어 나눕니다. 시드는 같은 분할을 다시 만들 수 있게
+        해 주는 숫자입니다. 아래에서 `train`과 `holdout`의 행 수를 확인하세요.
 
-        셸에서 `HPO_MODE=full jupyter lab`처럼 지정할 수 있습니다. 어떤 모드든
-        Grid의 조합 수는 다른 탐색기의 trial 수와 정확히 같습니다.
-
-        ### 실험 계약
-
-        - 모든 탐색기는 동일한 train/test split과 CV fold를 사용합니다.
-        - `learning_rate`, `max_depth`, `n_estimators`의 바깥 경계가 같습니다.
-        - 최적 파라미터는 **CV로만** 선택하고 test는 마지막에 한 번만 평가합니다.
-        - Grid의 유한 격자와 연속형 탐색기는 완전히 같은 점을 볼 수 없으므로,
-          후보 수·fit 수·시간을 함께 공개합니다.
+        `quick`에서는 `train`을 세 묶음(fold)으로 나눕니다. 두 묶음으로 학습하고
+        나머지 한 묶음으로 검증합니다. 세 묶음이 한 번씩 검증을 맡도록 바꿔 가며
+        구한 MSE의 평균이 **교차 검증(CV) 오차**입니다. 모델을 한 번 학습하는 일이
+        **fit**이니, 여기서는 trial 한 번에 fit이 세 번 필요합니다.
         """,
         """
-        ## 1. Execution modes and the experiment contract
+        ### Why one trial takes three fits in `quick`
 
-        | Mode | Purpose | Default behavior |
-        |---|---|---|
-        | `smoke` | CI and installation check | Minimum trials, fastest run |
-        | `quick` | Default learning mode | All core optimizers and two seeds |
-        | `full` | Deeper analysis | More trials, folds, and seeds |
+        First, shuffle and split the rows with seed 42. A seed is a number that lets
+        you reproduce the split. Check the sizes of `train` and `holdout` below.
 
-        Set a mode before starting Jupyter, for example
-        `HPO_MODE=full jupyter lab`. In every mode, the Grid candidate count
-        exactly matches the trial budget of the other optimizers.
-
-        ### Experiment contract
-
-        - Every optimizer sees the same train/test split and CV folds.
-        - The outer bounds of `learning_rate`, `max_depth`, and `n_estimators` match.
-        - Parameters are selected **only by CV**; the test split is evaluated once at the end.
-        - A finite Grid and continuous optimizers cannot inspect identical points, so the
-          notebook reports candidates, model fits, and time together.
+        In `quick`, split `train` into three groups called folds. Fit the model on
+        two folds and validate on the third. Rotate until each fold has served as
+        validation data once. The mean of the three MSEs is the **cross-validation
+        (CV) loss**. Training a model once is a **fit**, so one trial takes three fits.
         """,
     ),
     code(
         """
-        mode_table = pd.DataFrame(
-            [
-                {
-                    "mode": mode,
-                    "trials per method": preset.n_trials,
-                    "CV folds": preset.cv_folds,
-                    "seeds": len(preset.seeds),
-                    "grid candidates": preset.grid_size,
-                    "methods": ", ".join(preset.methods),
-                }
-                for mode in ("smoke", "quick", "full")
-                for preset in [ExperimentConfig.for_mode(mode)]
-            ]
+        dataset_name = "diabetes"
+        dataset = load_dataset(dataset_name)
+        example_seed = 42
+        preview_split = split_dataset(dataset, seed=example_seed)
+        print(f"{dataset.name}: {len(dataset.X)} rows, {dataset.X.shape[1]} features")
+        print(f"train={len(preview_split.train_X)}, holdout={len(preview_split.test_X)}")
+        display(preview_split.train_X.head(3))
+        """,
+    ),
+    md(
+        """
+        ### 먼저 CV 오차만 보고 골라 보세요
+
+        Grid는 미리 정한 값의 조합을 모두 시험합니다. 아래 셀에서 전체 비교 실험을
+        한 번 실행한 뒤 그 기록에서 시드 42, `max_depth=2`, `n_estimators=100`인
+        행만 꺼냅니다. 학습률만 다를 때 `cv_loss`가 가장 작은 행은 어느 것인가요?
+        다음 셀을 보기 전에 학습률을 하나 골라 보세요.
+        """,
+        """
+        ### Make your choice using only CV loss
+
+        Grid tries every combination of a fixed set of values. The cell below runs
+        the whole comparison once, then shows just the Grid trials with seed 42,
+        `max_depth=2` and `n_estimators=100`. When only the learning rate changes,
+        which row has the lowest `cv_loss`? Pick a rate before reading the next cell.
+        """,
+    ),
+    code(
+        """
+        benchmark = run_benchmark(config, dataset=dataset)
+        grid_run = next(
+            run for run in benchmark.runs
+            if run.method == "Grid" and run.seed == example_seed
         )
-        display(mode_table)
-        assert config.grid_size == config.n_trials
-        """,
-    ),
-    md(
-        """
-        ## 2. 먼저 개념 지도를 바로잡기
-
-        | 층위 | 예시 | 답하는 질문 |
-        |---|---|---|
-        | 탐색 전략 | Grid, Random, TPE, GP, CMA-ES | 다음 후보를 어디서 고를까? |
-        | 자원 배분 | Successive Halving, Hyperband, Pruning | 나쁜 후보를 언제 중단할까? |
-        | 실행 프레임워크 | Optuna, Hyperopt, Ray Tune | 저장·병렬화·재개를 어떻게 할까? |
-        | 평가 설계 | Holdout, CV, Nested CV, multi-seed | 결과를 얼마나 믿을 수 있을까? |
-
-        기존 튜토리얼에서 흔한 혼동은 “Optuna 대 Hyperopt”를 “TPE 대 TPE”처럼
-        비교하는 것입니다. 여기서는 Grid/Random/TPE/CMA-ES를 같은 Optuna 실행 틀로
-        비교하고, GP는 가벼운 Gaussian Process + Expected Improvement 구현을 사용합니다.
-
-        ![HPO concept map](pic/mindmap_kr.png)
-        """,
-        """
-        ## 2. Fix the conceptual map first
-
-        | Layer | Examples | Question answered |
-        |---|---|---|
-        | Search strategy | Grid, Random, TPE, GP, CMA-ES | Where should the next candidate come from? |
-        | Resource allocation | Successive Halving, Hyperband, pruning | When should a weak candidate stop? |
-        | Execution framework | Optuna, Hyperopt, Ray Tune | How do we store, parallelize, and resume? |
-        | Evaluation design | Holdout, CV, nested CV, multiple seeds | How much can we trust the result? |
-
-        A common tutorial mistake is comparing “Optuna versus Hyperopt” as if it were
-        “TPE versus TPE.” Here Grid, Random, TPE, and CMA-ES share the same Optuna
-        execution layer, while GP uses a lightweight Gaussian Process + Expected
-        Improvement implementation.
-
-        ![HPO concept map](pic/mindmap_en.png)
-        """,
-    ),
-    md(
-        """
-        ## 3. 데이터와 누수 없는 평가
-
-        기본 문제는 sklearn Diabetes 회귀 데이터입니다.
-
-        - 442개 샘플, 10개 특성
-        - LightGBM 회귀
-        - 선택 지표: CV MSE
-        - 최종 보고: 보지 않은 holdout MSE
-
-        **중요:** Baseline의 CV MSE와 테스트 MSE는 서로 다른 값입니다. 이 노트북은
-        둘을 같은 값처럼 비교하지 않습니다. 모든 방법은 CV에서 선택된 뒤 동일한
-        holdout split에서 딱 한 번 평가됩니다.
-        """,
-        """
-        ## 3. Data and leakage-free evaluation
-
-        The default task is sklearn's Diabetes regression dataset.
-
-        - 442 samples and 10 features
-        - LightGBM regression
-        - Selection metric: CV MSE
-        - Final report: unseen holdout MSE
-
-        **Important:** baseline CV MSE and test MSE are different quantities. This
-        notebook never substitutes one for the other. Each method is selected by CV
-        and evaluated exactly once on the same holdout split.
-        """,
-    ),
-    code(
-        """
-        dataset = load_dataset("diabetes")
-        preview_split = split_dataset(dataset, seed=config.seeds[0])
-
-        dataset_overview = pd.DataFrame(
-            {
-                "item": ["dataset", "task", "samples", "features", "train", "holdout", "metric"],
-                "value": [
-                    dataset.name,
-                    dataset.task,
-                    dataset.X.shape[0],
-                    dataset.X.shape[1],
-                    preview_split.train_X.shape[0],
-                    preview_split.test_X.shape[0],
-                    dataset.metric_name,
-                ],
-            }
+        rate_rows = (
+            grid_run.history.query("max_depth == 2 and n_estimators == 100")
+            .sort_values("learning_rate")[["learning_rate", "cv_loss"]]
+            .reset_index(drop=True)
         )
-        display(dataset_overview)
-        display(dataset.X.head(3))
-        """,
-    ),
-    md(
-        """
-        ## 4. 공정한 Black-box 탐색 비교
-
-        | 방법 | 다음 후보 선택 | 강점 | 주의점 |
-        |---|---|---|---|
-        | Grid | 정해진 모든 격자점 | 단순·재현 가능 | 차원이 늘면 조합 폭발 |
-        | Random | 분포에서 독립 표본 | 강한 baseline | 이전 결과를 학습하지 않음 |
-        | TPE | 좋은/나쁜 영역의 밀도 비율 | 혼합·조건부 공간에 강함 | startup trial 필요 |
-        | GP + EI | 확률적 대리 모델과 획득함수 | 저차원·비싼 목적함수 | trial 수 증가 시 대리 모델 비용 증가 |
-        | CMA-ES | 진화 전략 | 연속 공간의 상호작용 탐색 | 범주형·조건부 공간에 부적합 |
-
-        아래 실행은 방법마다 동일한 후보 수와 CV fold 수를 사용합니다. `full` 모드가
-        아니어도 모든 핵심 흐름을 볼 수 있습니다.
-        """,
-        """
-        ## 4. Fair black-box search benchmark
-
-        | Method | How the next candidate is chosen | Strength | Caveat |
-        |---|---|---|---|
-        | Grid | Every predefined grid point | Simple and reproducible | Combinatorial growth |
-        | Random | Independent samples from distributions | Strong baseline | Does not learn from history |
-        | TPE | Density ratio of good and bad regions | Strong on mixed/conditional spaces | Needs startup trials |
-        | GP + EI | Probabilistic surrogate and acquisition | Low-dimensional expensive objectives | Surrogate cost grows with trials |
-        | CMA-ES | Evolution strategy | Interactions in continuous spaces | Poor fit for categorical/conditional spaces |
-
-        The run below gives every method the same candidate count and CV fold count.
-        All core workflows are available without selecting `full` mode.
-        """,
-    ),
-    code(
-        """
-        benchmark = run_benchmark(config, dataset_name="diabetes")
-        benchmark_path = benchmark.save(ARTIFACT_DIR / "benchmark")
-        print(f"Saved benchmark tables to {benchmark_path}")
+        display(rate_rows.round(4))
         """,
         "benchmark",
     ),
+    md(
+        """
+        ### 고른 학습률을 전체 Grid의 결과와 비교해 보세요
+
+        방금 고른 값은 깊이와 트리 수를 고정했을 때의 답입니다. Grid는 같은 시드에서
+        **모든 조합**(`quick`에서는 12개)의 CV 오차를 비교해 한 조합을 골랐습니다.
+        그 설정으로 `train` 전체를 다시 학습하고 홀드아웃에서 한 번 잰 MSE를
+        확인하세요. 아래 셀은 저장된 값을 읽을 뿐, 모델을 다시 학습하지 않습니다.
+        """,
+        """
+        ### Compare your choice with the whole Grid
+
+        Your choice applies to one depth and tree count. For the same seed, Grid
+        chose the lowest CV loss across **all combinations** (12 in `quick`). The
+        benchmark then refit that configuration on all of `train` and measured MSE
+        once on the holdout. This cell reads those results without fitting again.
+        """,
+    ),
     code(
         """
-        summary_columns = [
-            "method",
-            "runs",
-            "cv_loss_mean",
-            "cv_loss_ci95",
-            "holdout_metric_mean",
-            "holdout_loss_ci95",
-            "search_seconds_mean",
-            "fit_count_mean",
-        ]
-        display(benchmark.summary[summary_columns].round(4))
+        best_rate = rate_rows.loc[rate_rows["cv_loss"].idxmin(), "learning_rate"]
+        print(f"Lowest CV MSE among these {len(rate_rows)} rates: learning_rate={best_rate:g}")
+        grid_choice = {
+            "seed": grid_run.seed,
+            "Grid trials": len(grid_run.history),
+            **grid_run.best_params,
+            "CV MSE": grid_run.best_cv_loss,
+            "holdout MSE": grid_run.holdout_metric,
+        }
+        display(pd.DataFrame([grid_choice]).round(4))
+        """,
+        "grid-choice",
+    ),
+    md(
+        """
+        학습률이 작다고 항상 좋은 건 아닙니다. 트리 하나가 예측을 조금씩만 고치면
+        같은 수의 트리로는 충분히 학습하지 못할 수 있습니다. 다른 깊이에서도 같은
+        답이 나올지 궁금하다면 `grid_run.history`의 **CV 오차**를 살펴보세요.
+        홀드아웃 점수를 보고 설정을 다시 고르면 그 데이터도 튜닝에 쓴 셈입니다.
 
-        budget_check = (
-            benchmark.runs_frame.query("method != 'Baseline'")
-            .groupby("method", as_index=False)["fit_count"]
-            .agg(["min", "max"])
-        )
-        display(budget_check)
+        ## 2. 다음 후보는 누가 고를까요?
+
+        **후보 제안 → 학습과 검증 → 결과 기록 → 다음 후보 제안**을 예산만큼 반복합니다.
+
+        | 역할 | 하는 일 | 이 노트북의 예 |
+        |---|---|---|
+        | 탐색기(searcher) | 다음 후보를 고릅니다. | Grid, Random, TPE, GP, CMA-ES |
+        | 조기 중단 규칙(pruner) | 중간 점수를 보고 학습을 계속할지 정합니다. | 뒤에서 쓸 Hyperband |
+        | 프레임워크 | 탐색기와 중단 규칙을 실행하고 기록을 관리합니다. | Optuna |
+        | 평가 설계 | 선택할 때와 최종 점검할 때 쓸 데이터를 구분합니다. | CV와 홀드아웃 |
+
+        **Random**은 앞선 결과와 무관하게 값을 뽑습니다. **TPE**(Tree-structured
+        Parzen Estimator)는 점수가 좋은 후보와
+        나머지 후보가 각각 어느 영역에 몰리는지 비교합니다. **CMA-ES**는 좋은 후보를
+        따라 다음에 값을 뽑을 분포를 바꿉니다. 이 세 방법과 Grid는 Optuna로 실행합니다.
+        **GP**는 따로 구현했습니다. 가우스 과정으로 오차와 불확실성을 추정한 뒤
+        예상 개선량(EI)이 큰 후보를 고릅니다.
+        """,
+        """
+        Smaller learning rates don't always help. When each tree makes only a tiny
+        correction, the same number of trees may not be enough. Curious about a
+        different depth? Look at **CV loss** in `grid_run.history`. If you change
+        your choice after seeing the holdout score, you've used the holdout for tuning.
+
+        ## 2. Who chooses the next candidate?
+
+        **Propose → fit and validate → record the result → propose again** until the budget runs out.
+
+        | Role | Job | Example here |
+        |---|---|---|
+        | Searcher | Choose the next candidate. | Grid, Random, TPE, GP, CMA-ES |
+        | Pruner | Use intermediate scores to decide whether to keep training. | Hyperband later in the chapter |
+        | Framework | Run the searcher and pruner and keep records. | Optuna |
+        | Evaluation design | Separate data for selection from data for the final check. | CV and holdout |
+
+        **Random** samples without using past scores. **TPE** (Tree-structured
+        Parzen Estimator) compares where the
+        better candidates cluster with where the others cluster. **CMA-ES** shifts
+        its sampling distribution toward successful candidates. These three and Grid
+        run in Optuna. Our separate **GP** implementation uses a Gaussian process to
+        estimate loss and uncertainty, then chooses by expected improvement (EI).
         """,
     ),
     md(
         """
-        ### 결과를 읽는 순서
+        ## 3. 학습 횟수가 같으면 시간도 같을까요?
 
-        1. `cv_loss_mean`: 탐색기가 실제로 최적화한 값
-        2. `holdout_metric_mean`: 선택 후 한 번 평가한 일반화 성능
-        3. `*_ci95`: seed가 바뀔 때의 불확실성 (`smoke`의 단일 seed에서는 `NaN`)
-        4. `search_seconds_mean`: 목적함수와 탐색기 오버헤드를 포함한 시간
-        5. `fit_count_mean`: trial 수가 달라도 계산량을 점검할 수 있는 지표
+        시드가 같으면 모든 방법이 같은 훈련 데이터, 홀드아웃, CV 폴드를 씁니다.
+        시드를 바꾸면 데이터 분할과 탐색에 쓰는 난수가 함께 바뀝니다.
+        탐색 범위는 같지만 Grid는 정해진 값만, 다른 방법은 그 사이 값도 시험합니다.
+        트리의 깊이와 개수가 다르면 같은 횟수로 학습해도 걸리는 시간이 달라집니다.
 
-        한 번의 실행에서 1등인 방법보다, 여러 seed에서 안정적이고 비용 대비 개선이
-        충분한 방법이 실무에서는 더 좋은 선택일 수 있습니다.
+        `quick`에서 탐색 방법 하나가 시드 하나에 쓰는 예산은 **12 × 3 + 1 = 37회**입니다.
+        후보 12개를 세 번씩 학습하고 선택한 설정으로 한 번 더 학습합니다.
+        `Baseline`은 튜닝하지 않은 LightGBM 설정 하나만 쓰므로 **1 × 3 + 1 = 4회**입니다.
+
+        설치만 확인할 때는 `smoke`, 예산을 늘리려면 `full`을 쓰세요.
+        Jupyter를 시작하기 전에 `HPO_MODE`를 설정합니다.
         """,
         """
-        ### Read results in this order
+        ## 3. Why the same fit count can take different amounts of time
 
-        1. `cv_loss_mean`: the quantity actually optimized
-        2. `holdout_metric_mean`: generalization after selection
-        3. `*_ci95`: uncertainty across seeds (`NaN` for the single-seed `smoke` mode)
-        4. `search_seconds_mean`: objective plus optimizer overhead
-        5. `fit_count_mean`: a compute check even when trial counts differ
+        For a given seed, the methods share a train/holdout split and CV folds.
+        Changing the seed changes both the split and the randomness in the search.
+        The bounds are the same, but Grid tries only the listed values while
+        other methods can try values in between. Deeper trees or more trees can
+        take longer even when the fit counts match.
 
-        The method that wins one run is often less useful than a stable method whose
-        improvement justifies its cost across seeds.
+        In `quick`, each search method uses **12 × 3 + 1 = 37 fits per seed**:
+        three fits for each of 12 trials and one refit of the chosen configuration.
+        The untuned LightGBM `Baseline` has just one configuration, so it takes
+        **1 × 3 + 1 = 4 fits**.
+
+        Choose `smoke` for an installation check or `full` for a larger budget.
+        Set `HPO_MODE` before starting Jupyter.
         """,
     ),
     code(
         """
+        presets = [ExperimentConfig.for_mode(mode) for mode in ("smoke", "quick", "full")]
+        display(pd.DataFrame([
+            {
+                "mode": preset.mode,
+                "trials": preset.n_trials,
+                "folds": preset.cv_folds,
+                "fits per search": preset.n_trials * preset.cv_folds + 1,
+                "seeds": preset.seeds,
+                "Grid rates": preset.grid_learning_rates,
+            }
+            for preset in presets
+        ]))
+        benchmark_path = benchmark.save(ARTIFACT_DIR / "benchmark")
+        print(f"Current Grid: {config.grid_space}")
+        print(f"Saved tables to {benchmark_path}")
+        """,
+    ),
+    md(
+        """
+        ### 같은 시드끼리 비교하세요
+
+        `cv_loss_mean`은 시드별로 선택한 설정의 CV 오차를 평균한 값입니다.
+        `holdout_metric_mean`은 그 설정을 홀드아웃에서 평가한 MSE의 평균입니다.
+        같은 시드에서 기준 모델보다 오차가 줄었나요? 시드를 바꿔도 그런가요?
+        이 표로 탐색 방법까지 고른다면 그 선택은 새 데이터로 평가해야 합니다.
+
+        시드가 하나면 관측값 하나만, 둘이면 두 값과 그 범위만 보세요.
+        `*_ci95`는 평균에 더하고 빼는 Student t 95% 신뢰구간의 **반폭**입니다.
+        한 번으로는 구할 수 없고 두 번으로는 매우 불안정합니다. 시드별 분할도
+        같은 데이터를 일부 공유하므로 신뢰구간으로 우열을 단정하지 마세요.
+        """,
+        """
+        ### Compare methods on the same seed
+
+        `cv_loss_mean` averages the selected CV losses across seeds.
+        `holdout_metric_mean` averages the holdout MSEs for those choices.
+        Did tuning beat the baseline on a given split? What if you change the seed?
+        If you use these holdout results to choose a method, evaluate that choice
+        on fresh data.
+
+        With one seed, report the single observation. With two, look at both
+        observations and their range. Each `*_ci95` value is a Student's t 95%
+        confidence interval **half-width**: add and subtract it from the mean.
+        It's undefined for one seed and unstable for two. Splits also reuse rows
+        from the same dataset, so these intervals can't settle a ranking.
+        """,
+    ),
+    code(
+        """
+        runs = benchmark.runs_frame
+        summary = benchmark.summary.set_index("method").sort_index()
+        score_columns = ["evaluation_kind", "runs", "cv_loss_mean", "holdout_metric_mean"]
+        display(summary[score_columns].round(4))
+        print("Holdout MSE by seed")
+        display(runs.pivot(index="method", columns="seed", values="holdout_loss").round(2))
+        if len(config.seeds) >= 3:
+            display(summary[["cv_loss_ci95", "holdout_loss_ci95"]].round(2))
+
+        expected_fits = config.n_trials * config.cv_folds + 1
+        assert runs.loc[runs.method != "Baseline", "fit_count"].eq(expected_fits).all()
+        """,
+    ),
+    md(
+        """
+        ### 그래프에서 무엇을 볼까요?
+
+        첫 그림의 선은 각 시드에서 그때까지 가장 낮았던 CV 오차의 평균입니다.
+        색을 칠한 범위는 시드별 최솟값부터 최댓값까지입니다. 신뢰구간과 구분하세요.
+        이어서 탐색 시간과 홀드아웃 오차의 관계, 시드에 따른 차이를 살펴보세요.
+
+        `requested_trees_cv`는 최종 학습을 빼고 CV에서 요청한 트리 수입니다.
+        계산량을 대략 가늠할 수 있습니다. `search_seconds`에 포함되는 시간은
+        방법마다 다릅니다. Optuna는 완료한 trial의 소요 시간을 합하고 GP는 탐색
+        반복문에 걸린 시간을 잽니다. 기준 모델은 CV 시간만 잽니다. 여기서 CV 시간의
+        합계(`evaluation_seconds`)를 빼면 탐색기 자체에 든 시간을 어림할 수 있습니다.
+        최종 학습(`train_seconds`)과 홀드아웃 전체 예측(`predict_milliseconds`)은
+        따로 잽니다. 실행 환경과 병렬 설정이 다르면 시간도 달라집니다.
+        """,
+        """
+        ### What do the plots show?
+
+        The first plot averages the lowest CV loss so far across seeds. Shading
+        spans the observed minimum to maximum, not a confidence interval. Next,
+        compare search time with holdout loss and see how scores vary across seeds.
+
+        `requested_trees_cv` counts trees requested during CV, excluding the final
+        refit. It's a rough guide to computation. `search_seconds` sums completed
+        trial durations for Optuna, times the search loop for GP and times CV
+        for the baseline. `evaluation_seconds` sums just the CV time.
+        The difference is only an estimate of optimizer
+        overhead. Final training (`train_seconds`) and prediction on the whole
+        holdout (`predict_milliseconds`) are timed separately. Hardware and
+        parallelism affect these times.
+        """,
+    ),
+    code(
+        """
+        budget_columns = [
+            "fit_count_mean", "requested_trees_cv_mean", "search_seconds_mean", "timing_basis"
+        ]
+        display(summary[budget_columns].round(4))
         figure, _ = plot_convergence(benchmark)
         figure.savefig(ARTIFACT_DIR / "convergence.png", dpi=160, bbox_inches="tight")
         plt.show()
@@ -444,118 +476,101 @@ CELLS = [
     ),
     md(
         """
-        ### 파라미터와 탐색 이력 확인
+        ## 4. TPE가 시험한 설정의 중요도
 
-        수렴곡선만으로는 탐색기가 왜 달라졌는지 알 수 없습니다. 선택된 파라미터와
-        TPE study의 importance를 함께 봅니다. Importance는 **현재 데이터·범위·trial에
-        국한된 진단값**이지, 파라미터의 보편적 중요도를 뜻하지 않습니다.
+        첫 시드의 TPE 탐색 기록으로 어떤 하이퍼파라미터가 CV 오차의 차이를 많이
+        설명하는지 추정합니다. 이 추정법(fANOVA)에도 시드를 지정합니다. 적은 수의
+        후보로 얻은 중요도는 데이터나 탐색 범위, 시도한 조합이 달라지면 바뀔 수 있습니다.
         """,
         """
-        ### Inspect parameters and search history
+        ## 4. Hyperparameter importance in the TPE run
 
-        A convergence curve does not explain why optimizers differ. Inspect selected
-        parameters and the TPE study's importance together. Importance is a diagnostic
-        **specific to this dataset, range, and trial history**, not a universal ranking.
+        Use the first seed's TPE history to estimate which hyperparameters explain
+        the variation in CV loss. We set a seed for the estimator (fANOVA) too.
+        With so few trials, the importance estimates can change with the data,
+        the search bounds or the combinations sampled. They aren't a universal ranking.
         """,
     ),
     code(
         """
-        selected_runs = (
-            benchmark.runs_frame.query("method != 'Baseline'")
-            [["method", "seed", "best_cv_loss", "holdout_metric", "best_params"]]
-            .sort_values(["seed", "best_cv_loss"])
-        )
-        display(selected_runs)
-
-        tpe_study = benchmark.studies[("TPE", config.seeds[0])]
-        importance = optuna.importance.get_param_importances(tpe_study)
-        importance_frame = pd.DataFrame(
-            {"parameter": importance.keys(), "importance": importance.values()}
-        )
-        display(importance_frame)
+        first_seed = config.seeds[0]
+        tpe_study = benchmark.studies[("TPE", first_seed)]
+        evaluator = optuna.importance.FanovaImportanceEvaluator(seed=first_seed)
+        importance = optuna.importance.get_param_importances(tpe_study, evaluator=evaluator)
+        display(runs.loc[runs.method == "TPE", ["seed", "best_cv_loss", "best_params"]])
+        display(pd.Series(importance, name=f"fANOVA (TPE seed {first_seed})").to_frame().round(4))
         """,
     ),
     md(
         """
-        ## 5. 탐색공간 설계가 알고리즘보다 먼저다
+        ## 5. 학습 방식에 따라 탐색 공간 나누기
 
-        잘못된 공간에서는 좋은 탐색기도 좋은 답을 찾을 수 없습니다.
+        학습률은 몇 배로 달라지는지가 중요해 로그 척도에서 뽑습니다. 트리 깊이는
+        정수로 정하고 잎 수는 `2 ** max_depth`를 넘지 않게 제한합니다.
 
-        - `learning_rate`처럼 자릿수가 중요한 값은 **log 분포**를 사용합니다.
-        - 정수와 실수를 구분하고 의미 없는 정밀도를 만들지 않습니다.
-        - `num_leaves ≤ 2^max_depth`처럼 도메인 제약을 코드로 표현합니다.
-        - `boosting_type='dart'`일 때만 `drop_rate`를 제안하는 식으로 조건부 공간을 만듭니다.
-
-        다음 실습은 GBDT와 DART가 서로 다른 하위 공간을 갖는 실제 조건부 TPE 탐색입니다.
+        이번에는 TPE로 두 가지 학습 방식도 시험합니다. GBDT에는 훈련에 쓸 행의
+        비율(`subsample`), DART에는 트리를 잠시 빼는 비율(`drop_rate`)만 제안합니다.
+        아래 표에서 한쪽 값이 비어 있는 이유가 보이나요?
         """,
         """
-        ## 5. Search-space design comes before the optimizer
+        ## 5. A conditional search space for two kinds of boosting
 
-        A good optimizer cannot rescue a bad search space.
+        We sample learning rates on a log scale because ratios matter here. Tree
+        depth is an integer, and a tree can have at most `2 ** max_depth` leaves.
 
-        - Use a **log distribution** for scale-sensitive values such as `learning_rate`.
-        - Distinguish integers from reals and avoid meaningless precision.
-        - Encode domain constraints such as `num_leaves ≤ 2^max_depth`.
-        - Create conditional branches, for example suggesting `drop_rate` only when
-          `boosting_type='dart'`.
-
-        The next exercise runs a real conditional TPE space where GBDT and DART have
-        different child parameters.
+        This time TPE also tries two kinds of boosting. Only GBDT gets a fraction
+        of training rows to sample (`subsample`). Only DART gets a fraction of trees
+        to drop temporarily (`drop_rate`). Can you explain the blanks in the table?
         """,
     ),
     code(
         """
-        conditional = run_conditional_search(config, dataset_name="diabetes")
-        display(
-            pd.DataFrame(
-                {
-                    "best CV loss": [conditional.best_cv_loss],
-                    "holdout metric": [conditional.holdout_metric],
-                    "best params": [conditional.best_params],
-                }
-            )
-        )
-        display(conditional.trials.sort_values("cv_loss").head())
+        conditional = run_conditional_search(config, dataset_name=dataset_name)
+        display(conditional.trials[[
+            "trial", "boosting_type", "subsample", "drop_rate", "cv_loss"
+        ]].head().round(4))
+        print(f"Best CV MSE: {conditional.best_cv_loss:.2f}")
+        print(f"Holdout MSE: {conditional.holdout_metric:.2f}")
+        print(conditional.best_params)
         """,
         "advanced",
     ),
     md(
         """
-        ## 6. Multi-fidelity: Hyperband가 실제로 중단하게 만들기
+        ## 6. Hyperband로 학습을 일찍 멈추기
 
-        TPE는 “어디를 탐색할지”, Hyperband는 “각 후보에 자원을 얼마나 줄지”를 결정합니다.
-        둘은 대체 관계가 아니라 결합할 수 있는 서로 다른 층입니다.
+        두 실험 모두 TPE가 후보를 고릅니다. 한쪽은 처음부터 트리 수를 최대로
+        지정합니다. 다른 쪽은 적게 시작해 `trial.report()`로 중간 CV 오차를 알리고,
+        Hyperband가 `trial.should_prune()`을 통해 중단할 후보를 가립니다.
+        계속할 후보는 각 폴드에서 이미 학습한 모델에 새 트리를 더합니다.
 
-        여기서는 boosting tree 수를 자원으로 봅니다.
-
-        1. 작은 tree budget으로 시작
-        2. `trial.report()`로 중간 CV loss 보고
-        3. `trial.should_prune()`으로 약한 후보 중단
-        4. 살아남은 fold의 LightGBM booster는 다음 rung에서 이어서 학습
-
-        따라서 아래 코드는 “Pruning이라고 설명하지만 실제로는 끝까지 학습”하는 예제가 아닙니다.
-        `resource_units`는 fold별로 추가 학습한 tree 수를 합산합니다.
+        `resource_units`는 폴드마다 **추가로 요청한 트리 수**를 합한 값입니다.
+        실제로 만든 트리 수나 연산량이 아니라 예산의 근삿값입니다. 여기서
+        `search_seconds`는 각 단계의 CV 시간을 더한 값입니다. 둘 다 최종 학습은
+        제외합니다. 일찍 멈추면 뒤늦게 좋아질 후보를 놓칠 수도 있습니다.
+        중단 결과가 다음 후보 제안에 영향을 줄 수 있으므로, 같은 후보 목록에서
+        중단 여부만 바꾼 비교는 아닙니다.
         """,
         """
-        ## 6. Multi-fidelity: make Hyperband actually stop work
+        ## 6. Stopping early with Hyperband
 
-        TPE decides **where to search**; Hyperband decides **how much resource each
-        candidate receives**. They belong to different layers and can be combined.
+        TPE proposes candidates in both runs. One run requests the maximum number
+        of trees up front. The other starts small, reports intermediate CV loss
+        with `trial.report()` and asks Hyperband whether to stop via
+        `trial.should_prune()`. Survivors add trees to each fold's existing model.
 
-        Here the number of boosting trees is the resource.
-
-        1. Start with a small tree budget.
-        2. Report intermediate CV loss with `trial.report()`.
-        3. Stop weak candidates with `trial.should_prune()`.
-        4. Continue each surviving fold's LightGBM booster at the next rung.
-
-        This is not an example that talks about pruning but trains every candidate to
-        completion. `resource_units` sums the additional trees trained across folds.
+        `resource_units` sums the **additional trees requested** across folds.
+        It's an approximate budget, not a count of trees actually grown or a
+        measure of computation. Here `search_seconds` sums the time spent on CV
+        stages. Both exclude the final refit. A candidate that starts slowly might
+        have done well if it had kept going. Pruning can also change which candidates
+        TPE proposes next, so these runs don't replay one fixed candidate list.
         """,
     ),
     code(
         """
-        multifidelity = run_multifidelity_demo(config, dataset_name="diabetes")
+        print(f"Requested trees per fold at each checkpoint: {config.resource_steps}")
+        multifidelity = run_multifidelity_demo(config, dataset_name=dataset_name)
         display(multifidelity.summary.round(4))
         display(
             multifidelity.trials.groupby(["strategy", "state"], as_index=False)
@@ -573,95 +588,85 @@ CELLS = [
     ),
     md(
         """
-        ## 7. Nested CV: 튜닝 자체의 과적합 측정
+        ## 7. 튜닝하면 항상 나아질까요?
 
-        같은 CV 결과를 보고 파라미터를 고른 뒤 그 CV 점수를 최종 성능처럼 보고하면
-        낙관적 편향이 생깁니다. Nested CV는 역할을 분리합니다.
+        후보를 고를 때 쓴 CV 오차를 그대로 최종 성적이라고 하면 지나치게 낙관적일 수
+        있습니다. **중첩 교차 검증(Nested CV)**에서는 전체 데이터를 새로 나눕니다.
+        바깥쪽 폴드 하나를 남겨 놓고 나머지 데이터 안에서만 TPE로 설정을 고릅니다.
+        남겨 둔 폴드에서 기준 모델과 튜닝한 모델을 나란히 평가한 뒤 폴드를 바꿔 반복합니다.
 
-        - **Inner CV:** 하이퍼파라미터 선택
-        - **Outer CV:** 선택 절차 전체의 일반화 성능 평가
-
-        비용이 크기 때문에 기본 모드에서는 작은 예산을 사용합니다. 논문·모델 선택처럼
-        신뢰성이 중요한 작업에서는 단일 holdout보다 강한 평가 방식입니다.
+        아래 `difference`는 튜닝한 모델의 MSE에서 기준 모델의 MSE를 뺀 값입니다.
+        음수면 개선, 양수면 악화입니다. TPE는 앞의 비교와 별도로 정한 내부 탐색 예산을
+        씁니다. 여기서는 이 예산으로 튜닝하는 절차 하나만 점검합니다. 모든 탐색 방법을
+        다시 비교하는 실험은 아니며 튜닝이 성능 개선을 보장하지도 않습니다.
         """,
         """
-        ## 7. Nested CV: measure overfitting by the tuning process
+        ## 7. Does tuning always help?
 
-        Selecting parameters from CV and then reporting that same CV score as final
-        performance creates optimistic bias. Nested CV separates the roles.
+        Reporting the same CV loss you used to pick a candidate can give an
+        optimistic estimate. **Nested CV** splits the full dataset afresh. Set
+        aside one outer fold and let TPE choose a configuration by CV inside the
+        remaining data. Evaluate that choice and the baseline on the same outer
+        fold. Rotate the outer fold and repeat.
 
-        - **Inner CV:** select hyperparameters
-        - **Outer CV:** evaluate the entire selection procedure
-
-        The default modes use a small budget because nested CV is expensive. It is
-        stronger than a single holdout when trustworthy model selection matters.
+        `difference` is tuned MSE minus baseline MSE. Negative means better,
+        positive means worse. TPE has its own inner budget here, separate from
+        the earlier benchmark. This checks one tuning procedure under that
+        budget. It doesn't compare all methods or guarantee an improvement.
         """,
     ),
     code(
         """
-        nested = run_nested_validation(config, dataset_name="diabetes")
-        display(nested)
-        nested_summary = pd.DataFrame(
-            {
-                "baseline outer loss mean": [nested["baseline_holdout_loss"].mean()],
-                "tuned outer loss mean": [nested["tuned_holdout_loss"].mean()],
-                "tuned outer loss std": [nested["tuned_holdout_loss"].std(ddof=1)],
-            }
-        )
-        display(nested_summary.round(4))
+        print(f"Per outer fold: {config.nested_trials} TPE trials, "
+              f"{config.nested_inner_folds} inner folds")
+        nested = run_nested_validation(config, dataset_name=dataset_name)
+        paired = nested.set_index("outer_fold")[["baseline_holdout_loss", "tuned_holdout_loss"]]
+        paired["difference"] = paired["tuned_holdout_loss"] - paired["baseline_holdout_loss"]
+        display(paired.round(2))
+        display(paired.agg(["mean", "std"]).round(2))
+        changes = paired["difference"]
+        print(f"TPE lowered MSE on {(changes < 0).sum()} of {len(paired)} outer folds. "
+              f"Mean change: {changes.mean():+.2f}")
         """,
         "advanced",
     ),
     md(
         """
-        ## 8. Multi-objective: 정확도 하나만 최적화하지 않기
+        ## 8. 오차를 조금 줄이려고 더 큰 모델을 쓸 만할까요?
 
-        프로덕션 모델은 정확도뿐 아니라 지연시간·메모리·모델 크기 제약을 받습니다.
-        여기서는 두 목적을 동시에 최소화합니다.
+        CV 오차와 모델 복잡도를 함께 줄이고 싶습니다. 여기서 복잡도는 설정한
+        `n_estimators × num_leaves`로 가늠합니다. 실제 모델 크기나 예측 시간은 아닙니다.
 
-        1. CV loss
-        2. 모델 복잡도 proxy = `n_estimators × num_leaves`
+        두 후보를 비교해 보세요. 한쪽이 두 지표에서 모두 뒤처지지 않고 적어도 한
+        지표에서 앞선다면 다른 쪽은 제외합니다. 이렇게 남는 후보들이 **파레토
+        경계(Pareto frontier)**를 이룹니다.
 
-        실행시간은 환경 잡음이 크므로 목적함수에는 결정적인 복잡도 proxy를 사용하고,
-        선택된 Pareto knee 모델의 실제 예측시간은 별도로 측정합니다. Pareto frontier의
-        어떤 점도 다른 점보다 두 목적 모두에서 나쁘지 않습니다.
-
-        > **다음 장으로 이어가기 (Chapter 2 — LLM 다목적 Pareto 탐색):**
-        > 같은 누수 없는 다목적 Pareto 방법론을 LLM 디코딩(`temperature`, `top_p`),
-        > `reasoning_effort`, LoRA(`hf_peft` vs `unsloth`)·양자화(`bf16`/`int4_ptq`/`int4_qat`)의
-        > 정확도-비용 트레이드오프로 확장한
-        > [Chapter 2: LLM Pareto 탐색 (`LLMParetoSearch.ipynb`)](LLMParetoSearch.ipynb)을 이어서 학습할 수 있습니다.
-        > 실측 H100 GPU 및 라이브 API 벤치마크는 컴패니언 저장소
-        > [`hyeonsangjeon/tune-shrink-serve`](https://github.com/hyeonsangjeon/tune-shrink-serve)와
-        > [`hyeonsangjeon/when-reasoning-pays-off`](https://github.com/hyeonsangjeon/when-reasoning-pays-off)에서 다룹니다.
+        이 예제에서는 경계 위의 CV 오차와 `log1p(complexity)`를 각각 최솟값 0, 최댓값
+        1이 되도록 바꾼 뒤 **두 값의 합**이 가장 작은 후보를 고릅니다. 값이 모두 같은
+        지표는 0으로 둡니다. 이렇게 고른 절충안(knee)만 홀드아웃에서 평가하고,
+        예측 시간도 따로 잽니다. [2장](LLMParetoSearch.ipynb)의 시뮬레이션에서는
+        합 대신 거리를 씁니다.
         """,
         """
-        ## 8. Multi-objective: optimize more than accuracy
+        ## 8. Is a small drop in error worth a larger model?
 
-        Production models face latency, memory, and size constraints in addition to
-        predictive quality. This exercise minimizes two objectives together.
+        We'd like to minimize both CV loss and model complexity. We approximate
+        complexity with the configured `n_estimators × num_leaves`. This doesn't
+        measure model size or prediction time.
 
-        1. CV loss
-        2. Model-complexity proxy = `n_estimators × num_leaves`
+        Discard a candidate if another is no worse on either objective and better
+        on at least one. The remaining candidates form the **Pareto frontier**.
 
-        Runtime is noisy across machines, so the objective uses a deterministic
-        complexity proxy and measures actual prediction time separately for the selected
-        Pareto-knee model. No point on the Pareto frontier is worse than another point
-        on both objectives.
-
-        > **Continue to Chapter 2 (LLM Multi-Objective Pareto Search):**
-        > Extend the same zero-leakage multi-objective Pareto protocol to LLM decoding
-        > (`temperature`, `top_p`), `reasoning_effort`, and LoRA (`hf_peft` vs `unsloth`) /
-        > quantization (`bf16`/`int4_ptq`/`int4_qat`) quality-cost trade-offs in
-        > [Chapter 2: LLM Pareto Search (`LLMParetoSearch_EN.ipynb`)](LLMParetoSearch_EN.ipynb).
-        > For hardware- and API-measured companion benchmarks, see
-        > [`hyeonsangjeon/tune-shrink-serve`](https://github.com/hyeonsangjeon/tune-shrink-serve) and
-        > [`hyeonsangjeon/when-reasoning-pays-off`](https://github.com/hyeonsangjeon/when-reasoning-pays-off).
+        On this frontier, min–max scale CV loss and `log1p(complexity)` separately
+        to the range 0 to 1. A constant objective gets 0. Choose the candidate with
+        the **smallest sum** of the two scaled values. We evaluate only this
+        compromise (the knee) on the holdout and time its predictions separately.
+        The [Chapter 2 simulation](LLMParetoSearch_EN.ipynb) uses distance instead.
         """,
     ),
     code(
         """
-        multiobjective = run_multiobjective_search(config, dataset_name="diabetes")
+        multiobjective = run_multiobjective_search(config, dataset_name=dataset_name)
         display(multiobjective.pareto.sort_values("complexity"))
         display(
             pd.DataFrame(
@@ -685,40 +690,28 @@ CELLS = [
     ),
     md(
         """
-        ## 9. 실무 운영: 저장·재개·내보내기
+        ## 9. SQLite에서 탐색 이어가기
 
-        긴 HPO는 프로세스가 종료되어도 이어져야 합니다. `run_search`는 Optuna sampler에
-        SQLite storage를 전달하면 기존 study를 불러오고 **목표 총 trial 수까지만** 추가합니다.
+        Optuna는 한 탐색의 기록을 `study`라고 부릅니다. 아래 셀을 두 번 실행해도
+        SQLite에 저장한 trial 수는 목표치를 넘지 않습니다. `run_search`가 이미 끝난
+        trial을 세고 남은 만큼만 추가하기 때문입니다. 단, 마지막 모델 학습과 평가는
+        다시 합니다.
 
-        - 같은 셀을 다시 실행해도 trial을 무한히 추가하지 않습니다.
-        - SQLite writer는 파일 lock으로 직렬화되어 동시 재개 시 목표 예산을 넘지 않습니다.
-        - 실패·중단 상태가 남은 study는 비용 누락을 막기 위해 새 이름으로 다시 시작합니다.
-        - 각 trial의 상태·파라미터·중간 속성이 SQLite에 남습니다.
-        - 기본 벤치마크는 이미 `runs.csv`, `history.csv`, `summary.csv`,
-          `best_params.json`, `config.json`을 내보냈습니다.
-        - CLI에서는 `hpo-lab benchmark --mode quick`으로 같은 엔진을 실행합니다.
-
-        병렬 trial은 목적함수 내부 CV 병렬화와 중첩하지 않는 것이 좋습니다. 이 튜토리얼은
-        oversubscription을 피하기 위해 trial은 직렬, CV의 `n_jobs`만 설정합니다.
+        기록을 이어 쓴다고 처음부터 중단 없이 실행했을 때와 **같은 순서로 후보가
+        나온다는 보장은 없습니다**. 재개할 때 TPE의 난수 시드가 바뀝니다.
+        데이터나 목적함수가 달라졌거나 완료하지 못한 trial이 남았다면 새 이름으로 시작하세요.
         """,
         """
-        ## 9. Operations: persistence, resume, and export
+        ## 9. Resuming a search from SQLite
 
-        Long HPO runs must survive process restarts. When `run_search` receives SQLite
-        storage for an Optuna sampler, it reloads the study and adds trials **only until
-        the target total is reached**.
+        Optuna calls the record of one search a `study`. Try running the next cell
+        twice. The number of trials in SQLite stays within the target because
+        `run_search` counts completed trials and adds only what's missing. It does
+        repeat the final refit and evaluation.
 
-        - Re-running the cell does not append trials forever.
-        - SQLite writers are file-locked so concurrent resumes cannot exceed the target.
-        - Studies containing failed or interrupted trials must restart under a new name
-          to keep cost accounting complete.
-        - Trial state, parameters, and intermediate attributes remain in SQLite.
-        - The benchmark already exported `runs.csv`, `history.csv`, `summary.csv`,
-          `best_params.json`, and `config.json`.
-        - The CLI runs the same engine with `hpo-lab benchmark --mode quick`.
-
-        Avoid nesting parallel trials and parallel CV. This tutorial executes trials
-        sequentially and controls only CV `n_jobs` to prevent oversubscription.
+        Resuming a study **doesn't guarantee the same sequence of candidates as an
+        uninterrupted search**. TPE gets a new random seed on resume. Use a new
+        study name if the data or objective changes or if any trial didn't complete.
         """,
     ),
     code(
@@ -729,14 +722,14 @@ CELLS = [
             cv_folds=min(3, config.cv_folds),
             methods=("TPE",),
         )
-        resume_split = split_dataset(dataset, seed=config.seeds[0])
+        resume_split = split_dataset(dataset, seed=first_seed)
         database_path = (ARTIFACT_DIR / "resume-study.db").resolve()
         resume_run = run_search(
             "TPE",
             dataset,
             resume_split,
             resume_config,
-            seed=config.seeds[0],
+            seed=first_seed,
             storage=f"sqlite:///{database_path}",
             study_name=f"notebook-resume-{config.mode}",
         )
@@ -750,25 +743,30 @@ CELLS = [
     ),
     md(
         """
-        ## 10. 회귀에서 분류로 확장
+        ## 10. 내 데이터로 실행하기
 
-        HPO 엔진은 Breast Cancer 분류 데이터와 ROC AUC도 지원합니다. `full` 모드에서는
-        Random과 TPE를 분류 문제에서도 실행합니다. 빠른 모드는 전체 실행시간을 지키기 위해
-        이 도전 과제를 건너뜁니다.
+        각 행이 같은 분포에서 독립적으로 뽑은 관측치라면 [수치형 CSV 회귀 예제](examples/tabular_csv.py)를
+        실행해 보세요. 먼저 `uv run --locked python examples/tabular_csv.py`로 기본 데이터를
+        시험하고 `--csv data.csv --target price`를 붙여 파일과 예측할 열을 지정하세요.
+        같은 사람의 기록이 여러 행에 걸치거나 시간 순서가 중요하다면 무작위 분할을 쓰지 마세요.
 
-        회귀에서 잘 작동한 탐색 범위가 분류에서도 적절하다는 보장은 없습니다. 데이터셋과
-        metric이 바뀌면 탐색공간과 validation protocol도 다시 검토해야 합니다.
+        아래는 `full`에서만 실행하는 분류 예제입니다. 유방암 데이터에서
+        Random과 TPE를 비교합니다. ROC AUC는 클수록 좋으므로 탐색기는
+        `1 - ROC AUC`를 최소화합니다.
         """,
         """
-        ## 10. Extend from regression to classification
+        ## 10. Run the example on your own data
 
-        The same engine supports the Breast Cancer classification dataset and ROC AUC.
-        In `full` mode, Random and TPE are also evaluated on classification. Faster modes
-        skip this challenge to preserve execution time.
+        For a numeric CSV of independent, identically distributed (i.i.d.) rows,
+        try the [regression example](examples/tabular_csv.py). Run
+        `uv run --locked python examples/tabular_csv.py` on the built-in data,
+        then append `--csv data.csv --target price` with your file and target.
+        Don't use random splits if the same person appears in multiple rows or
+        if time order matters.
 
-        A search space that works for regression is not automatically appropriate for
-        classification. Revisit both the space and validation protocol when the dataset
-        or metric changes.
+        The next example runs only in `full`. It compares Random and TPE on the
+        breast cancer classification dataset. Higher ROC AUC is better, so the
+        search minimizes `1 - ROC AUC`.
         """,
     ),
     code(
@@ -780,7 +778,7 @@ CELLS = [
                 methods=("Random", "TPE"),
             )
             classification.save(ARTIFACT_DIR / "classification")
-            display(classification.summary.round(4))
+            display(classification.summary.sort_values("method").round(4))
         else:
             display(Markdown(
                 "**Classification challenge skipped.** "
@@ -791,39 +789,28 @@ CELLS = [
     ),
     md(
         """
-        ## 11. 해석 체크리스트와 흔한 실패
+        ### 다시 실행하고 결과를 확인하는 법
 
-        - [ ] 테스트 세트를 파라미터 선택에 사용하지 않았는가?
-        - [ ] 비교 방법의 범위·fold·seed·후보 예산이 일치하는가?
-        - [ ] `loguniform`의 밑을 혼동하지 않았는가? (`exp`와 `10**x`는 다름)
-        - [ ] “Optuna”를 하나의 알고리즘처럼 부르지 않았는가?
-        - [ ] pruning 코드가 실제로 중간값을 보고하고 중단하는가?
-        - [ ] 한 번의 최고 점수 대신 분산과 비용을 함께 봤는가?
-        - [ ] 측정 시간의 하드웨어·병렬성·캐시 영향을 기록했는가?
-        - [ ] 파라미터 중요도를 현재 study 밖으로 일반화하지 않았는가?
+        터미널에서는 `uv run --locked hpo-lab benchmark --mode quick`으로 기본 비교를 실행합니다.
+        노트북의 표와 그림은 `artifacts/notebook-<mode>/`에 저장됩니다. 처음의 학습률
+        비교는 `benchmark/history.csv`에서, 최종 설정과 홀드아웃 점수는
+        `benchmark/runs.csv`에서 확인할 수 있습니다.
 
-        ### 이 실습의 한계
-
-        Diabetes는 작고 빠른 교육용 데이터입니다. 알고리즘 순위는 데이터, 공간, budget,
-        noise, seed에 따라 바뀝니다. 이 결과를 보편적 순위표로 사용하지 마세요.
+        다른 환경에서 결과를 비교할 때는 `benchmark/config.json`의 분할 식별값과
+        `benchmark/environment.json`의 실행 환경을 함께 확인하세요. 이 작은 데이터에서
+        얻은 결과가 다른 문제에도 그대로 맞지는 않습니다.
         """,
         """
-        ## 11. Interpretation checklist and common failures
+        ### Reproduce the run and find the results
 
-        - [ ] Was the test split excluded from parameter selection?
-        - [ ] Do methods share bounds, folds, seeds, and candidate budgets?
-        - [ ] Did you distinguish `exp` from `10**x` in log-uniform spaces?
-        - [ ] Did you avoid calling “Optuna” a single algorithm?
-        - [ ] Does pruning actually report intermediate values and stop work?
-        - [ ] Did you inspect variance and cost instead of one best score?
-        - [ ] Did you record hardware, parallelism, and cache effects on time?
-        - [ ] Did you avoid generalizing importance beyond the current study?
+        Run `uv run --locked hpo-lab benchmark --mode quick` for the main comparison in a
+        terminal. The notebook saves tables and figures under `artifacts/notebook-<mode>/`.
+        Find the opening learning-rate comparison in `benchmark/history.csv` and
+        the selected settings and holdout scores in `benchmark/runs.csv`.
 
-        ### Limitations
-
-        Diabetes is a small, fast teaching dataset. Rankings change with the data,
-        search space, budget, noise, and seed. Do not treat these results as a universal
-        leaderboard.
+        When comparing runs, check the split digests in `benchmark/config.json`
+        and the runtime in `benchmark/environment.json`. Results on this small
+        dataset need not carry over to another task.
         """,
     ),
     code(
@@ -844,17 +831,11 @@ CELLS = [
     ),
     md(
         """
-        ## 마무리
+        ### 더 읽어 보기
 
-        좋은 HPO는 “가장 화려한 optimizer”를 고르는 일이 아니라 다음을 명시하는 일입니다.
-
-        1. 무엇을 최적화하는가?
-        2. 어떤 공간을 허용하는가?
-        3. 계산 예산을 어떻게 셀 것인가?
-        4. 선택과 최종 평가를 어떻게 분리할 것인가?
-        5. 결과를 어떻게 재현하고 재개할 것인가?
-
-        ### 핵심 참고문헌
+        다음 실험을 시작하기 전에 탐색 공간, 목적함수, 예산, 홀드아웃을 열 시점을
+        적어 보세요. [실험 설계 체크리스트](skills/hpo-experiment-design/SKILL.md)도
+        참고할 수 있습니다.
 
         - Bergstra & Bengio, *Random Search for Hyper-Parameter Optimization* (2012)
         - Bergstra et al., *Algorithms for Hyper-Parameter Optimization* (2011)
@@ -862,20 +843,12 @@ CELLS = [
         - Li et al., *Hyperband: A Novel Bandit-Based Approach to Hyperparameter Optimization* (2018)
         - Akiba et al., *Optuna: A Next-generation Hyperparameter Optimization Framework* (2019)
 
-        실행 결과와 그림은 `artifacts/notebook-<mode>/`에 저장됩니다.
         """,
         """
-        ## Closing perspective
+        ### Further reading
 
-        Good HPO is not about choosing the fanciest optimizer. It is about stating:
-
-        1. What is being optimized?
-        2. Which space is allowed?
-        3. How is compute budget counted?
-        4. How are selection and final evaluation separated?
-        5. How can the run be reproduced and resumed?
-
-        ### Essential references
+        Before your next experiment, write down the search space, objective, budget
+        and when you'll open the holdout. Here's a [design checklist](skills/hpo-experiment-design/SKILL.md).
 
         - Bergstra & Bengio, *Random Search for Hyper-Parameter Optimization* (2012)
         - Bergstra et al., *Algorithms for Hyper-Parameter Optimization* (2011)
@@ -883,7 +856,6 @@ CELLS = [
         - Li et al., *Hyperband: A Novel Bandit-Based Approach to Hyperparameter Optimization* (2018)
         - Akiba et al., *Optuna: A Next-generation Hyperparameter Optimization Framework* (2019)
 
-        Tables and figures are saved under `artifacts/notebook-<mode>/`.
         """,
     ),
 ]
@@ -892,77 +864,59 @@ CELLS = [
 LLM_PARETO_CELLS = [
     md(
         """
-        <div align="center">
-          <h1>LLM 디코딩·추론 강도·LoRA(Unsloth) 다목적 Pareto 탐색</h1>
-          <p><strong>Grid · Random · NSGA-II · MOTPE · 2D Hypervolume · 95% CI · Zero Holdout Leakage</strong></p>
-        </div>
+        # 2장. 합성 데이터로 배우는 LLM 파레토 탐색 시뮬레이션
 
-        [English notebook](LLMParetoSearch_EN.ipynb) ·
-        [Chapter 1: Tabular HPO](HyperParameterInspect.ipynb) ·
-        [Agent Skill (`SKILL.md`)](skills/hpo-experiment-design/SKILL.md) ·
-        [한국어 README](README_KR.md) · [Project README](README.md)
+        정답을 맞힐 확률이 조금 높아진다면 두 배의 비용을 내시겠어요?
+        한 가지 설정을 고르기 전에 어떤 선택지가 있는지부터 살펴봅시다.
 
-        > **정직한 범위 안내 (Honest Boundary)**
-        > - 이 노트북은 GPU나 유료 API 키 없이 모든 학습자와 CI 러너가 누수 없는 다중 시드 Pareto HPO를
-        >   동일하게 검증할 수 있도록 설계된 **결정적 CPU 오프라인 item-cohort 벤치마크**를 실행합니다.
-        > - 실제 H100 GPU에서 측정한 Unsloth LoRA → TorchAO INT4 (PTQ/QAT) → vLLM 서빙 벤치마크는
-        >   [`hyeonsangjeon/tune-shrink-serve`](https://github.com/hyeonsangjeon/tune-shrink-serve)를 참고하세요.
-        > - 라이브 GPT-5.2(Azure AI Foundry)와 로컬 Ollama에서 실측한 reasoning effort 비용·지연시간·품질 및
-        >   PTU↔PAYG 용량 산정 분석은
-        >   [`hyeonsangjeon/when-reasoning-pays-off`](https://github.com/hyeonsangjeon/when-reasoning-pays-off)를 참고하세요.
+        **모의실험입니다.** [시뮬레이터](src/hpo_lab/llm_pareto.py)는 문항 360개의
+        난이도, 추론 깊이, 토큰 수 같은 특성을 생성합니다. 실제 LLM을 학습하거나
+        네트워크로 추론을 요청하지 않습니다. 청구서나 하드웨어 측정값도 쓰지 않습니다.
 
-        **GitHub 미리보기에는 `quick` 모드로 실행한 표와 차트가 포함되어 있습니다.**
-        직접 실행하면 현재 환경의 결과로 갱신됩니다.
+        [설치 안내](README_KR.md) | [1장. 실제 모델 학습](HyperParameterInspect.ipynb)
+        | [English](LLMParetoSearch_EN.ipynb)
         """,
         """
-        <div align="center">
-          <h1>LLM Decoding, Reasoning Effort &amp; LoRA (Unsloth) Multi-Objective Pareto Search</h1>
-          <p><strong>Grid · Random · NSGA-II · MOTPE · 2D Hypervolume · 95% CI · Zero Holdout Leakage</strong></p>
-        </div>
+        # Chapter 2. Simulated LLM Pareto search with synthetic data
 
-        [한국어 노트북](LLMParetoSearch.ipynb) ·
-        [Chapter 1: Tabular HPO](HyperParameterInspect_EN.ipynb) ·
-        [Agent Skill (`SKILL.md`)](skills/hpo-experiment-design/SKILL.md) ·
-        [한국어 README](README_KR.md) · [Project README](README.md)
+        Would you pay twice as much for a slightly higher chance of a correct answer?
+        Before picking a single setting, let's find out what choices we have.
 
-        > **Honest Boundary**
-        > - This notebook runs a **deterministic CPU offline item-cohort benchmark** so every learner and CI
-        >   runner can verify zero-leakage multi-seed Pareto HPO with zero GPU or API keys.
-        > - For real hardware-measured H100 Unsloth LoRA → TorchAO INT4 (PTQ/QAT) → vLLM serving benchmarks,
-        >   see [`hyeonsangjeon/tune-shrink-serve`](https://github.com/hyeonsangjeon/tune-shrink-serve).
-        > - For live GPT-5.2 (Azure AI Foundry) and local Ollama reasoning-effort cost, latency, quality, and
-        >   PTU↔PAYG capacity measurements, see
-        >   [`hyeonsangjeon/when-reasoning-pays-off`](https://github.com/hyeonsangjeon/when-reasoning-pays-off).
+        **This is a simulation.** The [simulator](src/hpo_lab/llm_pareto.py)
+        generates features for 360 items, such as difficulty, reasoning depth and
+        token counts. It never trains an LLM or sends inference requests over the
+        network. It uses no invoices or hardware measurements.
 
-        **The GitHub preview includes tables and charts executed in `quick` mode.**
-        Running the notebook replaces them with results from your environment.
+        [Setup](README.md) | [Chapter 1. Fitting real models](HyperParameterInspect_EN.ipynb)
+        | [한국어](LLMParetoSearch.ipynb)
         """,
     ),
     md(
         """
-        ## 이 장에서 배우는 것
+        ## 1. 어떤 값이 가정이고 어떤 값이 실측일까요?
 
-        1. **정확도 단일 지표 대신 2차원 Pareto frontier(오차율 ↓, 1k 요청당 비용 ↓)와 2D Hypervolume**을 최적화합니다.
-        2. **숨겨진 추론 토큰(hidden reasoning tokens)**까지 과금·지연시간에 반영해 작업 유형별(`short_factual` vs `multi_step_reasoning` vs `domain_adaptation_mcqa`) ROI 차이를 확인합니다.
-        3. **학습 백엔드 효율(`hf_peft` vs `unsloth`)**과 **서빙 정밀도 트레이드오프(`bf16` vs `int4_ptq` vs `int4_qat`)**를 분리해 해석합니다.
-        4. `Grid`, `Random`, `NSGA-II`, `MOTPE`를 **동일한 평가 예산과 다중 시드 95% 신뢰구간**으로 비교합니다.
-        5. `holdout_items`를 의도적으로 변조해도 CV 탐색과 knee 선택이 바이트 단위로 동일함을 코드로 직접 증명하고,
-           에이전트 스킬([`skills/hpo-experiment-design/SKILL.md`](skills/hpo-experiment-design/SKILL.md))로 재사용합니다.
+        | 표에 나오는 값 | 계산 방법 |
+        |---|---|
+        | 예상 정답률(`accuracy`) | 문항마다 수식으로 구한 정답 확률의 평균입니다. 실제 답안을 채점한 비율이 아닙니다. |
+        | 예상 비용(`cost_per_1k_usd`) | 요청 1,000건당 처리 비용에 학습 비용 일부를 더합니다. 두 비용 모두 가정한 값입니다. 숨은 추론 토큰은 출력 토큰에 한 번만 포함합니다. |
+        | 지연 시간(p95), GPU 메모리(VRAM), 숨은 토큰 비율 | 모두 수식으로 추정합니다. |
+        | `search_seconds`, `eval_seconds` | 이 컴퓨터에서 탐색과 후보 평가에 걸린 시간을 초 단위로 잽니다. 모델의 응답 시간과 다릅니다. |
+
+        GitHub의 표와 그림은 `quick` 모드로 실행한 결과입니다. 아래 셀에서 문항을
+        만들 때 쓴 시드와 데이터를 나눌 때 쓰는 시드가 다른지 확인해 보세요.
         """,
         """
-        ## What you will learn
+        ## 1. What's assumed and what's measured?
 
-        1. Optimize a **2D Pareto frontier (error rate ↓, USD cost per 1k requests ↓) and 2D Hypervolume**
-           instead of chasing accuracy alone.
-        2. Account for **billed hidden reasoning tokens** across workload strata (`short_factual`,
-           `multi_step_reasoning`, and `domain_adaptation_mcqa`) to separate high-ROI reasoning from wasted spend.
-        3. Separate **training-backend efficiency (`hf_peft` vs `unsloth`)** from **serving-precision
-           trade-offs (`bf16` vs `int4_ptq` vs `int4_qat`)**.
-        4. Compare `Grid`, `Random`, `NSGA-II`, and `MOTPE` under an **equal evaluation budget with multi-seed
-           95% confidence intervals**.
-        5. Prove live in code that mutating `holdout_items` leaves CV search and knee selection byte-for-byte
-           identical, and connect the workflow to
-           [`skills/hpo-experiment-design/SKILL.md`](skills/hpo-experiment-design/SKILL.md).
+        | Quantity | Where it comes from |
+        |---|---|
+        | Expected accuracy | Mean probability of a correct answer across items. We don't observe or grade answers. |
+        | Modeled cost (`cost_per_1k_usd`) | Assumed serving cost plus a share of training cost, in USD per 1,000 requests. Output tokens include hidden reasoning tokens once. |
+        | Latency (p95), GPU memory (VRAM), hidden token share | All come from formulas. |
+        | `search_seconds`, `eval_seconds` | Time spent searching and scoring locally, measured in seconds. Neither measures model response time. |
+
+        GitHub shows the `quick` run. In the next cell, compare the seed that
+        generated the items with the seeds used to split them.
         """,
     ),
     code(
@@ -980,10 +934,12 @@ LLM_PARETO_CELLS = [
         import pandas as pd
 
         from hpo_lab import (
+            BACKENDS,
             BASELINE_PARAMS,
-            HV_REF_COST,
-            HV_REF_ERROR,
-            LLMCohortSplit,
+            LORA_ALPHA_RATIOS,
+            LORA_RANKS,
+            QUANTIZATIONS,
+            REASONING_EFFORTS,
             LLMParetoConfig,
             analyze_llm_regimes,
             load_llm_cohort,
@@ -1006,273 +962,227 @@ LLM_PARETO_CELLS = [
         pd.set_option("display.max_colwidth", 120)
 
         config = LLMParetoConfig.from_env(default="quick")
+        cohort = load_llm_cohort(n_items=config.n_items)
+        first_seed = config.seeds[0]
         ARTIFACT_DIR = Path("artifacts") / f"llm-pareto-{config.mode}"
         ARTIFACT_DIR.mkdir(parents=True, exist_ok=True)
 
-        print(
-            f"mode={config.mode} | trials={config.n_trials} | "
-            f"folds={config.cv_folds} | seeds={config.seeds}"
-        )
-        print(
-            f"hv_ref=(error={HV_REF_ERROR:.1f}, cost=${HV_REF_COST:.1f}/1k) | "
-            f"artifacts={ARTIFACT_DIR}"
-        )
+        print(f"SIMULATED | {len(cohort.items)} synthetic items | generator seed={cohort.cohort_seed}")
+        print(f"mode={config.mode} | split seeds={config.seeds} | artifacts={ARTIFACT_DIR}")
         """,
         "setup",
     ),
     md(
         """
-        ## 1. 실행 모드와 동일 예산 실험 계약
+        ### 모델을 학습하지 않는데 왜 CV라고 부를까요?
 
-        | 모드 | 용도 | 기본 예산 |
-        |---|---|---|
-        | `smoke` | CI 및 빠른 점검 | 12 trials × 2 folds × 2 seeds |
-        | `quick` | 기본 학습·미리보기 | 24 trials × 3 folds × 5 seeds |
-        | `full` | 심층 다중 시드 비교 | 48 trials × 5 folds × 5 seeds |
+        시드마다 세 가지 문항 유형의 비율을 유지하면서 선택용 80%(`train_items`)와
+        홀드아웃 20%(`holdout_items`)로 나눕니다. 같은 시드에서는 모든 방법이
+        같은 문항을 받습니다.
 
-        ### 누수 없는 평가 계약 (Zero-Leakage Protocol)
-
-        - **계층적 80/20 분할:** seed마다 `workload` 비율을 보존해 `train_items`(80%)와 `holdout_items`(20%)를 분리합니다.
-        - **CV 전용 탐색 및 Knee 선택:** 모든 trial 평가, CV Pareto frontier 추출, 정규화된 Pareto knee 선택은
-          오직 `train_items` 내부의 `StratifiedKFold` CV에서만 수행합니다.
-        - **Holdout 단 1회 평가:** 탐색이 끝난 뒤 CV Pareto 후보(중복 제거)를 보지 않은 `holdout_items`에서
-          딱 한 번만 평가해 일반화 Hypervolume과 knee 지표를 기록합니다.
-        - **동일 예산 보장:** 모든 모드에서 `config.grid_size == config.n_trials`를 강제해 Grid와 연속/적응형 탐색기의
-          CV 평가 횟수를 정확히 일치시킵니다.
+        여기서 CV는 **묶음별로 점수를 계산해 평균하는 과정**입니다. `quick`에서는
+        선택용 문항을 세 묶음으로 나눠 각 문항을 후보마다 한 번씩 채점합니다.
+        1장과 달리 어떤 폴드에서도 모델을 학습하지 않습니다.
         """,
         """
-        ## 1. Execution modes and the equal-budget experiment contract
+        ### Why call it CV if we aren't fitting models?
 
-        | Mode | Purpose | Default budget |
-        |---|---|---|
-        | `smoke` | CI and quick verification | 12 trials × 2 folds × 2 seeds |
-        | `quick` | Default learning & preview | 24 trials × 3 folds × 5 seeds |
-        | `full` | Deep multi-seed analysis | 48 trials × 5 folds × 5 seeds |
+        For each seed, set aside 20% of items for the holdout (`holdout_items`)
+        and use 80% for selection (`train_items`), preserving the proportions of
+        the three workloads. All methods see the same split for that seed.
 
-        ### Zero-leakage evaluation protocol
-
-        - **Stratified 80/20 item split:** each seed splits `train_items` (80%) and `holdout_items` (20%)
-          while preserving the 3 workload strata.
-        - **CV-only search & knee selection:** every trial evaluation, CV Pareto frontier extraction, and
-          normalized Pareto knee choice uses `StratifiedKFold` CV on `train_items` exclusively.
-        - **Holdout touched once:** only after search finishes is each unique CV-Pareto configuration scored
-          once on unseen `holdout_items` to compute holdout hypervolume and knee metrics.
-        - **Equal evaluation budget:** every mode enforces `config.grid_size == config.n_trials` so Grid and
-          adaptive optimizers spend the exact same number of CV evaluations.
+        Here CV means **scoring groups of items and averaging the scores**.
+        In `quick`, we divide the selection items into three folds and score each
+        item once per candidate. Unlike Chapter 1, no fold trains a model.
         """,
     ),
     code(
         """
-        mode_table = pd.DataFrame(
-            [
-                {
-                    "mode": mode,
-                    "n_trials": preset.n_trials,
-                    "cv_folds": preset.cv_folds,
-                    "seeds": len(preset.seeds),
-                    "grid_size": preset.grid_size,
-                    "methods": ", ".join(preset.methods),
-                }
-                for mode in ("smoke", "quick", "full")
-                for preset in [LLMParetoConfig.for_mode(mode)]
-            ]
-        )
-        display(mode_table)
-        assert config.grid_size == config.n_trials
-        print(
-            f"Verified equal-budget contract: grid_size == n_trials == {config.n_trials}"
-        )
+        split = split_llm_cohort(cohort, seed=first_seed, test_size=config.test_size)
+        print(f"Synthetic items: selection={len(split.train_items)}, holdout={len(split.holdout_items)}")
+        display(split.train_items.groupby("workload").agg(
+            items=("item_id", "count"),
+            mean_difficulty=("difficulty", "mean"),
+            mean_reasoning_depth=("reasoning_depth", "mean"),
+            mean_prompt_tokens=("prompt_tokens", "mean"),
+        ).round(3))
+        display(split.train_items.head(3))
         """,
     ),
     md(
         """
-        ## 2. Item-Level 코호트와 8-파라미터 혼합 탐색공간
+        ## 2. 시도 횟수가 같으면 탐색 조건도 같을까요?
 
-        코호트는 서로 다른 추론·도메인 적응 특성을 지닌 3개 작업 계층으로 균형 구성됩니다.
+        `quick`에서 Grid는 **백엔드 2개 × 양자화 방식 3개 × 추론 강도 4단계 = 24개**
+        조합을 모두 시험합니다. 나머지 다섯 설정은 고정합니다. 모델을 조정하는
+        LoRA의 크기와 배율, 학습률, 그리고 답을 생성할 때 쓰는 `temperature`와
+        `top_p`입니다. 이 값들은 모두 시뮬레이터의 입력입니다.
 
-        - `short_factual`: 짧은 사실 질의 — 과도한 추론 토큰은 품질 이득 없이 비용·지연시간만 증가시킵니다.
-        - `multi_step_reasoning`: 다단계 추론 — `reasoning_effort` 상향의 품질 수익이 가장 크게 나타납니다.
-        - `domain_adaptation_mcqa`: 도메인 적응 객관식 — 적절한 LoRA `rank`·`learning_rate`·`alpha` 조합이 핵심입니다.
+        Random은 무작위로 후보를 뽑습니다. NSGA-II는 세대마다 후보 집단을 바꾸고
+        MOTPE는 앞선 점수의 분포를 보고 후보를 고릅니다. 이 세 방법은 여덟 설정을
+        모두 바꿀 수 있습니다.
 
-        ### 8-파라미터 혼합·결합 탐색공간
-
-        | 파라미터 | 도메인 / 스케일 | 주요 영향 축 |
-        |---|---|---|
-        | `backend` | `hf_peft`, `unsloth` | 정확도 동일, 학습 비용·VRAM 절감 |
-        | `lora_rank` | `4, 8, 16, 32, 64` | 도메인 적응 용량·학습 비용·VRAM |
-        | `lora_alpha_ratio` | `1.0, 2.0` (`lora_alpha = rank × ratio`) | LoRA 스케일링 안정성 |
-        | `learning_rate` | `[5e-5, 1e-3]` (log scale) | rank·quantization과 상호작용, 과적합 제어 |
-        | `quantization` | `bf16`, `int4_ptq`, `int4_qat` | 서빙 비용·지연시간·VRAM vs 정확도 트레이드오프 |
-        | `reasoning_effort` | `none`, `low`, `medium`, `high` | 숨겨진 추론 토큰 과금·지연시간 vs 다단계 추론 정확도 |
-        | `temperature` | `[0.0, 1.0]` | 디코딩 무작위성(긴 CoT에서 오차 증폭) |
-        | `top_p` | `[0.6, 1.0]` | 토큰 꼬리 확률 절단 |
+        `quick`에서 시드 하나당 각 탐색 방법으로 **후보 24개 × 3묶음 = 72회** 평가합니다.
+        횟수는 같아도 탐색 공간이 달라서 탐색기만의 효과를 분리할 수 없습니다.
+        기준 설정(`Baseline`)은 한 조합만 평가합니다.
         """,
         """
-        ## 2. Item-level cohort and 8-parameter mixed search space
+        ## 2. Do equal trial counts mean equal search spaces?
 
-        The cohort balances 3 workload strata with distinct reasoning and adaptation dynamics:
+        In `quick`, Grid varies three categorical settings: **2 backends ×
+        3 quantization options × 4 reasoning effort levels = 24 trials**. It
+        fixes the other five: the rank and scale of a LoRA adapter, learning rate
+        and two decoding settings (`temperature` and `top_p`). All are simulator
+        inputs.
 
-        - `short_factual`: concise factual lookups — extra reasoning tokens inflate cost and latency without accuracy gain.
-        - `multi_step_reasoning`: multi-hop problems — higher `reasoning_effort` yields substantial accuracy gains.
-        - `domain_adaptation_mcqa`: domain-shifted MCQA — well-matched LoRA `rank`, `learning_rate`, and `alpha` dominate quality.
+        Random samples independently, NSGA-II evolves a population of candidates,
+        and MOTPE uses distributions from earlier scores. Each of these methods can
+        vary all eight settings.
 
-        ### 8-parameter mixed & coupled search space
-
-        | Parameter | Domain / scale | Primary effect |
-        |---|---|---|
-        | `backend` | `hf_peft`, `unsloth` | Accuracy parity; cuts peak VRAM & amortized training cost |
-        | `lora_rank` | `4, 8, 16, 32, 64` | Adaptation capacity, training compute, and VRAM |
-        | `lora_alpha_ratio` | `1.0, 2.0` (`lora_alpha = rank × ratio`) | Coupled LoRA scaling stability |
-        | `learning_rate` | `[5e-5, 1e-3]` (log scale) | Interacts with rank & quantization; controls overfitting |
-        | `quantization` | `bf16`, `int4_ptq`, `int4_qat` | Serving cost, latency, and VRAM vs accuracy |
-        | `reasoning_effort` | `none`, `low`, `medium`, `high` | Billed hidden tokens & latency vs reasoning accuracy |
-        | `temperature` | `[0.0, 1.0]` | Sampling variance amplified across longer CoT chains |
-        | `top_p` | `[0.6, 1.0]` | Nucleus tail truncation |
+        In `quick`, each search method gets **24 trials × 3 scoring batches =
+        72 evaluations per seed**. The search spaces differ, so the comparison
+        doesn't isolate the optimizer's effect. `Baseline` scores just one setting.
         """,
     ),
     code(
         """
-        cohort = load_llm_cohort(n_items=config.n_items)
-        preview_split = split_llm_cohort(
-            cohort,
-            seed=config.seeds[0],
-            test_size=config.test_size,
-        )
-
-        cohort_overview = pd.DataFrame(
-            {
-                "item": [
-                    "cohort",
-                    "total_items",
-                    "train_items (80%)",
-                    "holdout_items (20%)",
-                    "sha256_digest",
-                ],
-                "value": [
-                    cohort.name,
-                    len(cohort.items),
-                    len(preview_split.train_items),
-                    len(preview_split.holdout_items),
-                    cohort.digest[:16],
-                ],
-            }
-        )
-        display(cohort_overview)
-
-        stratum_summary = (
-            cohort.items.groupby("workload", as_index=False)
-            .agg(
-                items=("item_id", "count"),
-                difficulty=("difficulty", "mean"),
-                reasoning_depth=("reasoning_depth", "mean"),
-                domain_shift=("domain_shift", "mean"),
-                prompt_tokens=("prompt_tokens", "mean"),
-                base_output_tokens=("base_output_tokens", "mean"),
-            )
-            .round(3)
-        )
-        display(stratum_summary)
-        display(cohort.items.head(4))
-        print(f"Untuned Baseline params: {BASELINE_PARAMS}")
+        search_space = {
+            "backend": BACKENDS,
+            "lora_rank": LORA_RANKS,
+            "lora_alpha_ratio": LORA_ALPHA_RATIOS,
+            "learning_rate": f"{config.min_learning_rate} to {config.max_learning_rate} (log)",
+            "quantization": QUANTIZATIONS,
+            "reasoning_effort": REASONING_EFFORTS,
+            "temperature": f"{config.min_temperature} to {config.max_temperature}",
+            "top_p": f"{config.min_top_p} to {config.max_top_p}",
+        }
+        print(f"SIMULATED | {config.mode} | {config.n_trials} trials × {config.cv_folds} batches")
+        display(pd.DataFrame({
+            "Baseline": BASELINE_PARAMS,
+            "Grid": config.grid_space,
+            "Random, NSGA-II, MOTPE": search_space,
+        }))
         """,
     ),
     md(
         """
-        ## 3. 동일 예산 다목적 Pareto 벤치마크 (`Grid`, `Random`, `NSGA-II`, `MOTPE` vs `Baseline`)
+        ## 3. 파레토 경계에서 절충안 고르기
 
-        단일 최적점만 비교하면 저비용 영역과 고정확도 영역의 선택 폭을 놓치게 됩니다.
-        따라서 각 탐색기가 찾은 비지배 해집합(Pareto frontier)이 기준점
-        `(error = 1.0, cost = $8.0 / 1k req)`에 대해 지배하는 면적인
-        **2D Hypervolume(높을수록 우수)**을 핵심 지표로 삼고, CV에서 선택한 knee의 holdout 정확도·비용과
-        CV 평가 횟수를 함께 검증합니다.
+        예상 오답률(`1 - accuracy`)과 예상 비용은 모두 낮을수록 좋습니다.
+        비용이 같은 두 후보가 있다면 오답률이 더 높은 쪽은 뺄 수 있겠죠.
+        두 지표 중 하나를 낮추려면 다른 하나를 높여야 하는 후보들이
+        **파레토 경계(Pareto frontier)**를 이룹니다.
+
+        첫 시드의 MOTPE 결과에서 절충안(knee)을 직접 찾아봅시다. **탐색 방법과 시드마다**
+        CV로 구한 경계 안에서 오답률과 비용을 각각 최솟값 0, 최댓값 1이 되도록 바꿉니다.
+        값이 모두 같은 지표는 0으로 둡니다. 두 지표가 모두 최솟값인 점 `(0, 0)`까지
+        직선거리(유클리드 거리)가 가장 짧은 후보를 고릅니다. `np.hypot`이 이 거리를 구합니다.
         """,
         """
-        ## 3. Equal-budget multi-objective Pareto benchmark (`Grid`, `Random`, `NSGA-II`, `MOTPE` vs `Baseline`)
+        ## 3. Choosing a compromise on the Pareto frontier
 
-        Comparing a single best point hides the trade-off span between low-cost and high-accuracy operating
-        points. We score each optimizer's non-dominated frontier using **2D Hypervolume (higher is better)**
-        relative to `(error = 1.0, cost = $8.0 / 1k req)`, alongside unseen holdout knee accuracy, knee cost,
-        and exact CV evaluation counts.
+        We want both lower expected error (`1 - accuracy`) and lower modeled
+        cost. Why keep a setting with more errors at the same cost? On the
+        **Pareto frontier** you can't lower one objective without raising the other.
+
+        Let's find a compromise (the knee) for MOTPE on the first seed.
+        For **each method and seed**, use the minimum and maximum on that CV
+        frontier to scale error and cost separately from 0 to 1. A constant
+        axis gets 0.
+        Pick the candidate with the shortest straight-line (Euclidean) distance
+        to the ideal point `(0, 0)`. `np.hypot` computes that distance.
         """,
     ),
     code(
         """
         result = run_llm_pareto_benchmark(config)
-        benchmark_path = result.save(ARTIFACT_DIR / "benchmark")
-        saved_files = sorted(path.name for path in benchmark_path.iterdir())
-        print(f"Saved LLM Pareto artifacts to {benchmark_path}: {saved_files}")
+        example = next(
+            run for run in result.runs
+            if run.method == "MOTPE" and run.seed == first_seed
+        )
+        front = example.cv_pareto.set_index("trial")[["cv_error_rate", "cv_cost_per_1k_usd"]]
+        span = front.max() - front.min()
+        scaled = (front - front.min()) / span.replace(0, 1)
+        distance = np.hypot(scaled["cv_error_rate"], scaled["cv_cost_per_1k_usd"])
+        print(f"SIMULATED | MOTPE | seed={first_seed} | cost in USD per 1,000 requests")
+        display(front.assign(distance=distance, knee=front.index == distance.idxmin()).round(4))
+        assert distance.idxmin() == example.knee_trial
         """,
         "benchmark",
     ),
+    md(
+        """
+        ### 홀드아웃에서는 몇 번 채점할까요?
+
+        먼저 CV에서 파레토 경계와 절충안을 확정합니다. 각 방법과 시드에서 경계 위의
+        후보 중 중복을 뺀 뒤 **후보마다 한 번씩** 홀드아웃에서 채점합니다. 후보 수가
+        다르니 방법마다 딱 한 번 채점하는 것은 아닙니다. 홀드아웃에서 경계의 모양이
+        바뀌더라도 절충안을 다시 고르지 않습니다.
+
+        아래 표에서 `cv_eval_count`는 묶음별 채점 횟수, `holdout_eval_count`는
+        홀드아웃에서 채점한 설정 수입니다. `search_seconds`는 탐색 반복문에 걸린
+        시간입니다. 기준 설정은 CV 시간만 재며, 어느 쪽도 홀드아웃 시간은 포함하지 않습니다.
+        """,
+        """
+        ### How often do we score the holdout?
+
+        First fix the frontier and knee using CV. Then score **each distinct
+        configuration on that CV frontier once on the holdout, per method and
+        seed**. That's not one evaluation per method. The number of candidates
+        varies. Even if the holdout frontier changes shape, don't pick a new knee.
+
+        In the table, `cv_eval_count` counts scoring batches. `holdout_eval_count`
+        counts configurations scored on the holdout. `search_seconds` times the
+        search loop, or just CV for the baseline. Both exclude holdout scoring.
+        """,
+    ),
     code(
         """
-        summary_columns = [
-            "method",
-            "runs",
-            "cv_hv_mean",
-            "cv_hv_ci95",
-            "holdout_hv_mean",
-            "holdout_hv_ci95",
-            "holdout_pareto_size_mean",
-            "knee_holdout_accuracy_mean",
-            "knee_holdout_accuracy_ci95",
-            "knee_holdout_cost_mean",
-            "knee_holdout_cost_ci95",
-            "knee_holdout_vram_gib_mean",
-            "cv_eval_count_mean",
-            "holdout_eval_count_mean",
-            "search_seconds_mean",
+        runs = result.runs_frame
+        first_split = runs.loc[runs.seed == first_seed].set_index("method")
+        budget_columns = [
+            "evaluation_kind", "n_trials", "cv_eval_count", "cv_pareto_size",
+            "holdout_eval_count", "holdout_pareto_size", "search_seconds",
         ]
-        display(result.summary[summary_columns].round(4))
-
-        budget_check = (
-            result.runs_frame.query("method != 'Baseline'")
-            .groupby("method", as_index=False)
-            .agg(
-                min_cv_evals=("cv_eval_count", "min"),
-                max_cv_evals=("cv_eval_count", "max"),
-                mean_holdout_evals=("holdout_eval_count", "mean"),
-            )
-        )
-        display(budget_check)
+        display(first_split[budget_columns].round(4))
         expected_cv_evals = config.n_trials * config.cv_folds
-        assert (budget_check["min_cv_evals"] == expected_cv_evals).all()
-        assert (budget_check["max_cv_evals"] == expected_cv_evals).all()
-        print(
-            f"Verified equal CV evaluation budget across all optimizers: "
-            f"{expected_cv_evals} CV evals/run"
-        )
+        assert runs.loc[runs.method != "Baseline", "cv_eval_count"].eq(expected_cv_evals).all()
+        benchmark_path = result.save(ARTIFACT_DIR / "benchmark")
+        print(f"Saved simulation tables to {benchmark_path}")
         """,
     ),
     md(
         """
-        ## 4. Pareto Frontier와 다중 시드 95% 신뢰구간 시각화
+        ## 4. 절충안 하나와 경계 전체를 구분해 봅시다
 
-        아래 두 차트를 함께 읽으면 탐색기의 구조적 차이와 불확실성이 동시에 드러납니다.
+        아래 그림의 세로축은 오답률 대신 **예상 정답률**입니다. 왼쪽으로 갈수록
+        예상 비용이 낮고 위로 갈수록 정답 확률이 높습니다. CV에서 고른 절충안이
+        홀드아웃에서 어디에 놓였는지 찾아보세요.
 
-        1. **Pareto Frontier 차트 (`MOTPE`):** 회색 점은 CV에서 지배된 trial, 실선은 보지 않은 holdout에서
-           재평가된 Pareto frontier, 별표는 CV에서만 고른 Pareto knee의 holdout 성적, 다이아몬드는
-           untuned Baseline입니다.
-        2. **다중 시드 95% 신뢰구간 차트:** 단일 시드 리더보드는 분할 운에 크게 흔들립니다. 여러 seed에 걸친
-           Student-$t$ 95% CI와 개별 seed 산점도를 함께 확인하고, `cv_hv_mean`과 `holdout_hv_mean`의
-           일반화 격차(generalization gap)를 점검합니다.
+        경계 전체를 비교할 때는 **하이퍼볼륨(HV)**을 씁니다. 오답률과 비용을 축으로
+        놓고 후보마다 기준점까지 직사각형을 그려 보세요. 두 값 모두 기준점보다
+        낮은 후보만 포함하고, 겹치는 부분을 한 번만 센 넓이가 HV입니다. 같은 기준점에서
+        넓을수록 좋습니다. 기준점을 바꾸면 비교 결과도 달라질 수 있습니다.
         """,
         """
-        ## 4. Pareto frontier and multi-seed 95% confidence interval visualizations
+        ## 4. One compromise or the whole frontier?
 
-        Read both plots together to inspect frontier shape and cross-seed uncertainty:
+        The vertical axis below shows **expected accuracy**, not error. Left
+        means lower modeled cost. Up means a higher probability of a correct
+        answer. Find where the CV-selected knee landed on the holdout.
 
-        1. **Pareto frontier (`MOTPE`):** gray dots are CV-dominated trials, the solid curve is the holdout
-           Pareto frontier, the star marks the CV-selected knee evaluated on unseen holdout items, and the
-           diamond marks the untuned Baseline.
-        2. **Multi-seed 95% CI hypervolume:** single-seed leaderboards fluctuate with split luck. Inspect the
-           Student-$t$ 95% CI, per-seed dots, and the CV-to-holdout generalization gap (`cv_hv_mean` vs
-           `holdout_hv_mean`).
+        To compare whole frontiers, use **hypervolume (HV)**. Imagine axes for
+        error and cost. Draw a rectangle from each candidate to a reference point.
+        Only candidates below the reference on both axes count. HV is the area
+        covered, counting overlaps only once. Larger is better for a fixed
+        reference. Changing the reference can change the comparison.
         """,
     ),
     code(
         """
-        figure, _ = plot_llm_pareto_frontier(result, method="MOTPE")
+        print(f"Simulation HV reference: error={config.hv_ref_error}, "
+              f"cost=USD {config.hv_ref_cost} per 1,000 requests")
+        figure, _ = plot_llm_pareto_frontier(result, method="MOTPE", seed=first_seed)
         figure.savefig(
             ARTIFACT_DIR / "llm-pareto-frontier.png",
             dpi=160,
@@ -1281,8 +1191,28 @@ LLM_PARETO_CELLS = [
         plt.show()
         """,
     ),
+    md(
+        """
+        시드별 점들이 얼마나 흩어져 있나요? `quick`에서는 같은 합성 문항을 다섯 번
+        다르게 나눕니다. `*_ci95`는 시드별 값의 평균에 더하고 빼는 Student t 95%
+        신뢰구간의 반폭입니다. 시드가 두 개인 `smoke`에서는 두 관측값의 범위를
+        먼저 보세요. 이 구간으로 실제 서비스의 성능을 예측할 수는 없습니다.
+        """,
+        """
+        How far apart are the dots for individual seeds? `quick` splits the same
+        synthetic items five ways. The `*_ci95` columns give the half-widths of
+        Student's t 95% confidence intervals for the means across seeds. In
+        `smoke`, focus on the range of the two observations. These intervals
+        don't predict performance in a real deployment.
+        """,
+    ),
     code(
         """
+        summary = result.summary.set_index("method").sort_index()
+        hv_columns = ["evaluation_kind", "runs", "cv_hv_mean", "holdout_hv_mean"]
+        if len(config.seeds) >= 3:
+            hv_columns += ["cv_hv_ci95", "holdout_hv_ci95"]
+        display(summary[hv_columns].round(4))
         figure, _ = plot_llm_hypervolume_ci(result)
         figure.savefig(
             ARTIFACT_DIR / "llm-hypervolume-ci.png",
@@ -1294,99 +1224,71 @@ LLM_PARETO_CELLS = [
     ),
     md(
         """
-        ## 5. CV에서 선택한 Pareto Knee의 Holdout 점검
+        ## 5. HV가 크면 고른 설정도 저렴할까요?
 
-        Hypervolume 요약만 보지 않고, 각 `(method, seed)`에서 CV 기준으로 선택된 knee 설정이 보지 않은
-        holdout에서 어떤 정확도·비용·p95 지연시간·VRAM을 기록하는지 확인합니다. 또한 `cv_hypervolume`과
-        `holdout_hypervolume` 차이를 함께 비교해 CV 선택이 holdout으로 일관되게 일반화되는지 점검합니다.
+        HV가 가장 커도 선택한 설정의 비용이 가장 낮다는 보장은 없습니다.
+        첫 시드의 절충안만 비교해 보세요. 아래 정답률은 확률로, 비용은 요청
+        1,000건당 달러로 표시합니다. 지연 시간의 95번째 백분위수와 VRAM을 포함해
+        모두 시뮬레이션으로 구한 값입니다.
         """,
         """
-        ## 5. Inspecting CV-selected Pareto knees on unseen holdout
+        ## 5. Does a larger HV mean a cheaper knee?
 
-        Look beyond aggregate hypervolume to inspect the exact CV-selected knee configuration per
-        `(method, seed)` on unseen holdout accuracy, cost, p95 latency, and peak VRAM, alongside the
-        `cv_hypervolume` vs `holdout_hypervolume` generalization gap.
+        The largest HV need not yield the cheapest compromise. Compare just
+        the selected knees for the first seed. Accuracy is a probability here,
+        and cost is in USD per 1,000 requests. All outcomes, including the 95th
+        percentile of latency and VRAM, come from the simulation.
         """,
     ),
     code(
         """
-        knee_columns = [
-            "method",
-            "seed",
-            "cv_hypervolume",
-            "holdout_hypervolume",
-            "knee_cv_error",
-            "knee_holdout_accuracy",
-            "knee_holdout_cost",
-            "knee_holdout_p95_latency_ms",
-            "knee_params",
-        ]
-        knee_table = (
-            result.runs_frame[knee_columns]
-            .sort_values(["seed", "holdout_hypervolume"], ascending=[True, False])
-            .reset_index(drop=True)
-        )
-        display(knee_table.round(4))
-
-        hv_gap = (
-            result.runs_frame.assign(
-                hv_gap=lambda df: df["holdout_hypervolume"] - df["cv_hypervolume"]
-            )
-            .groupby("method", as_index=False)
-            .agg(
-                cv_hv_mean=("cv_hypervolume", "mean"),
-                holdout_hv_mean=("holdout_hypervolume", "mean"),
-                hv_gap_mean=("hv_gap", "mean"),
-                hv_gap_std=("hv_gap", "std"),
-            )
-            .sort_values("holdout_hv_mean", ascending=False)
-            .round(4)
-        )
-        display(hv_gap)
+        print(f"SIMULATED | seed={first_seed} | MOTPE knee: {example.knee_params}")
+        display(first_split[[
+            "holdout_hypervolume", "knee_trial", "knee_holdout_accuracy",
+            "knee_holdout_cost", "knee_holdout_p95_latency_ms", "knee_holdout_vram_gib",
+        ]].round(4))
         """,
     ),
     md(
         """
-        ## 6. 레짐 분해: Reasoning Effort와 LoRA(`Unsloth`) + INT4
+        ## 6. 두 백엔드의 예상 정답률은 왜 같을까요?
 
-        집계 평균 뒤의 메커니즘을 확인하기 위해 `analyze_llm_regimes()`로 두 축을 분리합니다.
+        `analyze_llm_regimes()`는 첫 시드의 **선택용 문항**만 씁니다. 홀드아웃으로
+        새 설정을 시험하지 않습니다.
 
-        - **작업 계층 × `reasoning_effort` (숨겨진 토큰 ROI):**
-          `short_factual`에서는 추론 강도를 높여도 정확도가 거의 오르지 않거나 오히려 떨어지면서 숨겨진 토큰 비용만
-          급증합니다. 반대로 `multi_step_reasoning`에서는 `low`→`medium` 구간에서 큰 정확도 향상이 나타납니다.
-          라이브 API/로컬 모델에서 실측한 동일 패턴과 PTU↔PAYG 용량 손익분기 분석은
-          [`hyeonsangjeon/when-reasoning-pays-off`](https://github.com/hyeonsangjeon/when-reasoning-pays-off)에서
-          확인할 수 있습니다.
-        - **LoRA 백엔드(`hf_peft` vs `unsloth`) × 양자화(`bf16`/`int4_ptq`/`int4_qat`):**
-          `unsloth`는 `hf_peft`와 **정확도 동등성(parity)**을 유지하면서 피크 학습 VRAM과 상각 학습 비용을 크게
-          낮춥니다. 반면 `int4_ptq`/`int4_qat`는 서빙 비용과 지연시간을 줄이는 대신 소폭의 정확도 손실이 발생하며,
-          QAT가 PTQ보다 정확도 손실을 더 잘 방어합니다. 실제 H100 Unsloth → TorchAO INT4 → vLLM 서빙 측정치는
-          [`hyeonsangjeon/tune-shrink-serve`](https://github.com/hyeonsangjeon/tune-shrink-serve)를 참고하세요.
+        - 첫 표에서는 다른 설정을 고정하고 문항 유형별로 추론 강도만 바꿉니다.
+          시뮬레이터는 추론 강도를 높이면 숨은 토큰이 늘고 짧은 사실 질문보다
+          여러 단계를 거치는 문제에서 정답 확률이 더 많이 오른다고 가정합니다.
+        - 둘째 표에서는 양자화 방식이 같은 두 행을 나란히 보세요. 수식에서
+          `hf_peft`와 `unsloth`는 **정답 확률이 같고** `unsloth`의 학습 비용과
+          VRAM은 더 낮습니다. INT4가 처리 비용과 오답률에 미치는 영향도 미리
+          정해 두었습니다. 실제 제품을 비교해 얻은 결론이 아닙니다.
         """,
         """
-        ## 6. Regime decomposition: reasoning effort and LoRA (`Unsloth`) + INT4
+        ## 6. Why do the two backends have identical expected accuracy?
 
-        Use `analyze_llm_regimes()` to separate the two physical trade-offs behind the aggregate frontier:
+        `analyze_llm_regimes()` uses only **selection items** from the first seed.
+        It doesn't try new settings on the holdout.
 
-        - **Workload × `reasoning_effort` (hidden-token ROI):**
-          On `short_factual`, raising reasoning effort adds billed hidden tokens with zero or negative
-          accuracy gain. On `multi_step_reasoning`, moving from `none` to `low`/`medium` yields large
-          accuracy improvements before diminishing returns at `high`. See live GPT-5.2 and Ollama
-          measurements plus PTU↔PAYG capacity analysis in
-          [`hyeonsangjeon/when-reasoning-pays-off`](https://github.com/hyeonsangjeon/when-reasoning-pays-off).
-        - **LoRA backend (`hf_peft` vs `unsloth`) × quantization (`bf16`/`int4_ptq`/`int4_qat`):**
-          `unsloth` preserves **exact accuracy parity** with `hf_peft` while cutting peak training VRAM and
-          amortized training cost. Meanwhile `int4_ptq` and `int4_qat` shift the serving cost/latency
-          frontier downward with a small accuracy trade-off that QAT mitigates better than PTQ. See live H100
-          Unsloth → TorchAO INT4 → vLLM measurements in
-          [`hyeonsangjeon/tune-shrink-serve`](https://github.com/hyeonsangjeon/tune-shrink-serve).
+        - The first table varies reasoning effort within each workload, keeping
+          other settings fixed. The simulator assumes more hidden tokens at
+          higher effort and a bigger gain in expected accuracy for multi-step
+          problems than for short factual questions.
+        - In the second table, compare two rows with the same quantization.
+          The formulas assume **equal accuracy** for `hf_peft` and `unsloth`,
+          with lower training cost and VRAM for `unsloth`. The effects of INT4
+          on serving cost and error are also built in. These aren't findings
+          about the real products.
         """,
     ),
     code(
         """
-        workload_df, lora_df = analyze_llm_regimes(cohort, seed=config.seeds[0])
+        workload_df, lora_df = analyze_llm_regimes(
+            cohort, seed=first_seed, test_size=config.test_size
+        )
+        print("SIMULATED | selection items only")
         display(workload_df.round(4))
-        display(lora_df.round(4))
+        display(lora_df.sort_values(["quantization", "backend"]).round(4))
 
         figure, _ = plot_llm_workload_decomposition(workload_df, lora_df)
         figure.savefig(
@@ -1399,112 +1301,69 @@ LLM_PARETO_CELLS = [
     ),
     md(
         """
-        ## 7. Zero-Leakage 실시간 검증과 Agent Skill (`SKILL.md`)
+        ## 7. 홀드아웃만 바꾸면 선택도 바뀔까요?
 
-        "Holdout을 보지 않았다"는 주장은 문장이 아니라 **불변식 테스트**로 증명할 수 있습니다.
-        아래 셀은 `holdout_items`의 난이도·도메인 이동·프롬프트 토큰을 극단적으로 변조한 뒤 같은 시드로
-        `MOTPE`를 다시 실행합니다. Holdout 점수는 크게 달라지지만, **CV Hypervolume과 CV에서 선택된
-        `knee_params`는 바이트 단위로 완전히 동일**해야 합니다.
-
-        ### 재현 CLI 및 코딩 에이전트 재사용
-
-        - CLI 재현: `uv run hpo-lab llm-pareto --mode quick`
-        - 코딩 에이전트 스킬: [`skills/hpo-experiment-design/SKILL.md`](skills/hpo-experiment-design/SKILL.md)는
-          누수 차단, 동일 예산, 다중 시드 95% CI, 레이어 분리, 숨겨진 추론 토큰 과금 규칙을 재사용 가능한
-          에이전트 워크플로로 패키징합니다.
+        `smoke` 예산으로 진행하는 별도 모의실험입니다. 선택용 문항과 시드는 그대로
+        두고 홀드아웃의 난이도, 도메인 차이, 입력 토큰 수만 바꿔 MOTPE를 한 번 더 실행합니다.
+        아래 검사는 **이 시드와 변경 조건에서** 홀드아웃 HV가 달라져도 CV의 HV와
+        선택한 설정이 같았는지만 확인합니다. 다른 탐색 방법은 검사하지 않으며
+        이 결과만으로 모든 데이터 누수 가능성을 배제할 수도 없습니다.
         """,
         """
-        ## 7. Live zero-leakage verification and Agent Skill (`SKILL.md`)
+        ## 7. Does changing the holdout change the choice?
 
-        "We did not peek at holdout" should be proven by an **invariance test**, not prose. The cell below
-        severely mutates `holdout_items` (`difficulty`, `domain_shift`, and `prompt_tokens`) and re-runs
-        `MOTPE` with the same seed. Holdout metrics shift dramatically, yet **CV hypervolume and CV-selected
-        `knee_params` remain byte-for-byte identical**.
-
-        ### CLI reproduction & coding-agent skill
-
-        - CLI reproduction: `uv run hpo-lab llm-pareto --mode quick`
-        - Agent skill: [`skills/hpo-experiment-design/SKILL.md`](skills/hpo-experiment-design/SKILL.md)
-          encodes the zero-leakage, equal-budget, multi-seed 95% CI, layer-separation, and hidden-token
-          accounting rules for coding agents.
+        In a separate simulation with the `smoke` budget, keep the selection items
+        and seed fixed. Change only holdout difficulty, domain shift and prompt token
+        counts, then rerun MOTPE. We check whether CV hypervolume and the selected settings stay
+        the same while holdout hypervolume changes **for this seed and mutation**.
+        This can't rule out every kind of leakage or speak for other methods.
         """,
     ),
     code(
         """
-        probe_seed = config.seeds[0]
-        probe_config = replace(
-            config,
-            n_trials=min(12, config.n_trials),
-            cv_folds=min(2, config.cv_folds),
-        )
-        original_split = split_llm_cohort(
-            cohort,
-            seed=probe_seed,
-            test_size=config.test_size,
-        )
-        mutated_holdout = original_split.holdout_items.copy()
-        mutated_holdout["difficulty"] = 0.99
-        mutated_holdout["domain_shift"] = 0.99
-        mutated_holdout["prompt_tokens"] = mutated_holdout["prompt_tokens"] * 3
-        mutated_split = LLMCohortSplit(
-            train_items=original_split.train_items,
-            holdout_items=mutated_holdout,
-            seed=probe_seed,
-        )
+        probe = LLMParetoConfig.for_mode("smoke")
+        changed_items = split.holdout_items.copy()
+        changed_items["difficulty"] = 0.99
+        changed_items["domain_shift"] = 0.99
+        changed_items["prompt_tokens"] *= 3
+        changed_split = replace(split, holdout_items=changed_items)
 
-        run_clean = run_llm_pareto_search(
-            "MOTPE",
-            original_split,
-            probe_config,
-            seed=probe_seed,
-        )
-        run_mutated = run_llm_pareto_search(
-            "MOTPE",
-            mutated_split,
-            probe_config,
-            seed=probe_seed,
-        )
+        run_clean = run_llm_pareto_search("MOTPE", split, probe, seed=first_seed)
+        run_mutated = run_llm_pareto_search("MOTPE", changed_split, probe, seed=first_seed)
 
         assert run_clean.cv_hypervolume == run_mutated.cv_hypervolume
         assert run_clean.knee_params == run_mutated.knee_params
+        assert run_clean.knee_trial == run_mutated.knee_trial
         assert run_clean.holdout_hypervolume != run_mutated.holdout_hypervolume
 
-        leakage_check = pd.DataFrame(
-            [
-                {
-                    "variant": "original_holdout",
-                    "cv_hypervolume": run_clean.cv_hypervolume,
-                    "holdout_hypervolume": run_clean.holdout_hypervolume,
-                    "knee_holdout_accuracy": run_clean.knee_holdout_accuracy,
-                    "knee_holdout_cost": run_clean.knee_holdout_cost,
-                },
-                {
-                    "variant": "mutated_holdout",
-                    "cv_hypervolume": run_mutated.cv_hypervolume,
-                    "holdout_hypervolume": run_mutated.holdout_hypervolume,
-                    "knee_holdout_accuracy": run_mutated.knee_holdout_accuracy,
-                    "knee_holdout_cost": run_mutated.knee_holdout_cost,
-                },
-            ]
+        print(f"SIMULATED | MOTPE seed={first_seed}, {probe.n_trials} trials, "
+              f"{probe.cv_folds} batches | same CV HV and knee parameters")
+        check = pd.DataFrame(
+            [run_clean.as_record(), run_mutated.as_record()],
+            index=["original holdout", "changed holdout"],
         )
-        display(leakage_check.round(4))
-        print(
-            "Zero-leakage invariant verified: CV hypervolume and knee_params are "
-            "byte-for-byte identical despite mutated holdout_items."
-        )
+        display(check[["cv_hypervolume", "holdout_hypervolume", "knee_trial"]].round(4))
         """,
         "verification",
     ),
     md(
         """
-        ## 8. 실행 환경 출처 및 참고문헌
+        ## 8. 모의실험 다시 실행하기
 
-        재현 가능한 벤치마크는 결과 표와 함께 Python 및 핵심 패키지 버전을 함께 기록합니다.
+        터미널에서는 `uv run --locked hpo-lab llm-pareto --mode quick`으로
+        기본 모의실험을 다시 실행할 수 있습니다. 노트북 결과는 `artifacts/llm-pareto-<mode>/`에
+        남습니다. `benchmark/trials.csv`의 `is_cv_pareto`와 `is_knee`를 확인해 보세요.
+        `benchmark/runs.csv`에서 같은 방법과 시드를 찾으면 선택한 설정의 홀드아웃
+        결과를 볼 수 있습니다.
         """,
         """
-        ## 8. Environment provenance and references
+        ## 8. Reproduce the simulation
 
-        Reproducible benchmarks record exact Python and core package versions alongside every published table.
+        From a terminal, run `uv run --locked hpo-lab llm-pareto --mode quick`
+        to repeat the main simulation. Notebook results go under
+        `artifacts/llm-pareto-<mode>/`. Find `is_cv_pareto` and `is_knee` in
+        `benchmark/trials.csv`, then look up the same method and seed in
+        `benchmark/runs.csv` to see how the choice scored on the holdout.
         """,
     ),
     code(
@@ -1533,32 +1392,33 @@ LLM_PARETO_CELLS = [
     ),
     md(
         """
-        ### 핵심 참고문헌 및 컴패니언 저장소
+        ### 더 읽어 보기
+
+        이 장에서 다른 문제에 적용할 수 있는 것은 후보를 고르고 평가하는 절차입니다.
+        [실험 설계 체크리스트](skills/hpo-experiment-design/SKILL.md)를 참고하세요.
+        실제 하드웨어와 모델을 사용한 사례는 [tune-shrink-serve](https://github.com/hyeonsangjeon/tune-shrink-serve)와
+        [when-reasoning-pays-off](https://github.com/hyeonsangjeon/when-reasoning-pays-off)에서
+        다룹니다. 이 모의실험의 입력값은 해당 실측 자료에서 가져온 것이 아닙니다.
 
         - Deb et al., *A Fast and Elitist Multiobjective Genetic Algorithm: NSGA-II* (2002)
         - Ozaki et al., *Multiobjective Tree-Structured Parzen Estimator for Computationally Expensive Optimization Problems* (2020)
         - Hu et al., *LoRA: Low-Rank Adaptation of Large Language Models* (2022)
         - Akiba et al., *Optuna: A Next-generation Hyperparameter Optimization Framework* (2019)
-        - Companion Repo — H100 Unsloth LoRA → TorchAO INT4 (PTQ/QAT) → vLLM 실측:
-          [`hyeonsangjeon/tune-shrink-serve`](https://github.com/hyeonsangjeon/tune-shrink-serve)
-        - Companion Repo — 라이브 GPT-5.2 & 로컬 Ollama Reasoning Effort 비용·지연·품질·PTU↔PAYG 실측:
-          [`hyeonsangjeon/when-reasoning-pays-off`](https://github.com/hyeonsangjeon/when-reasoning-pays-off)
-
-        실행 표와 차트는 `artifacts/llm-pareto-<mode>/`에 저장됩니다.
         """,
         """
-        ### Essential references & companion repositories
+        ### Further reading
+
+        Take the selection and evaluation procedure to your next problem.
+        This [design checklist](skills/hpo-experiment-design/SKILL.md) can help.
+        For examples with actual hardware and models, see
+        [tune-shrink-serve](https://github.com/hyeonsangjeon/tune-shrink-serve)
+        and [when-reasoning-pays-off](https://github.com/hyeonsangjeon/when-reasoning-pays-off).
+        This simulation doesn't load those measurements.
 
         - Deb et al., *A Fast and Elitist Multiobjective Genetic Algorithm: NSGA-II* (2002)
         - Ozaki et al., *Multiobjective Tree-Structured Parzen Estimator for Computationally Expensive Optimization Problems* (2020)
         - Hu et al., *LoRA: Low-Rank Adaptation of Large Language Models* (2022)
         - Akiba et al., *Optuna: A Next-generation Hyperparameter Optimization Framework* (2019)
-        - Companion Repo — H100 Unsloth LoRA → TorchAO INT4 (PTQ/QAT) → vLLM measurements:
-          [`hyeonsangjeon/tune-shrink-serve`](https://github.com/hyeonsangjeon/tune-shrink-serve)
-        - Companion Repo — Live GPT-5.2 & local Ollama reasoning-effort cost, latency, quality & PTU↔PAYG measurements:
-          [`hyeonsangjeon/when-reasoning-pays-off`](https://github.com/hyeonsangjeon/when-reasoning-pays-off)
-
-        Tables and figures are saved under `artifacts/llm-pareto-<mode>/`.
         """,
     ),
 ]
@@ -1586,6 +1446,7 @@ def build_notebook(
         )
     _, cell_specs = CHAPTERS[chapter]
     cells = []
+    code_index = 0
     for index, spec in enumerate(cell_specs):
         source = spec.ko if language == "ko" else spec.en
         if spec.kind == "markdown":
@@ -1598,7 +1459,9 @@ def build_notebook(
                 execution_count=None,
                 outputs=[],
             )
-            cell["id"] = f"shared-code-{index:02d}"
+            # Inserting a paragraph must not renumber executable cells.
+            cell["id"] = f"shared-code-{code_index:02d}"
+            code_index += 1
         cells.append(cell)
 
     notebook = nbformat.v4.new_notebook(
@@ -1686,19 +1549,31 @@ def runtime_fingerprint(notebook: nbformat.NotebookNode) -> str:
     return digest.hexdigest()
 
 
+def _without_prose(notebook: nbformat.NotebookNode) -> nbformat.NotebookNode:
+    """Ignore plain Markdown only when deciding whether to reuse execution."""
+
+    source = copy(notebook)
+    source.cells = [
+        cell
+        for cell in notebook.cells
+        if cell.cell_type != "markdown" or cell.metadata or cell.get("attachments")
+    ]
+    return source
+
+
 def preserve_execution(
     existing: nbformat.NotebookNode,
     generated: nbformat.NotebookNode,
 ) -> None:
     """Keep published outputs when regeneration does not change code cells."""
 
-    if not source_matches(existing, generated):
-        return
     execution = existing.metadata.get("hpo_lab", {}).get("execution")
     if (
-        not execution
-        or execution.get("runtime_sha256")
-        != runtime_fingerprint(generated)
+        not isinstance(execution, dict)
+        or execution.get("mode") != EXECUTION_MODE
+        or execution.get("outputs_synchronized") is not True
+        or not source_matches(_without_prose(existing), _without_prose(generated))
+        or execution.get("runtime_sha256") != runtime_fingerprint(generated)
     ):
         return
 

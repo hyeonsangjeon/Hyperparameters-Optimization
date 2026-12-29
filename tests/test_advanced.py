@@ -1,6 +1,9 @@
 from __future__ import annotations
 
+from dataclasses import replace
+
 import pandas as pd
+import pytest
 
 from hpo_lab import (
     ExperimentConfig,
@@ -18,6 +21,14 @@ def test_hyperband_reports_and_prunes_real_intermediate_work(
     summary = result.summary.set_index("strategy")
     pruned = result.trials[result.trials["state"] == "PRUNED"]
 
+    assert summary["evaluation_kind"].eq("measured").all()
+    assert result.trials["evaluation_kind"].eq("measured").all()
+    assert summary["timing_basis"].eq("cv_evaluation_sum").all()
+    for strategy, trials in result.trials.groupby("strategy"):
+        assert len(trials) == config.advanced_trials
+        assert summary.loc[strategy, "search_seconds"] == pytest.approx(
+            trials["eval_seconds"].sum()
+        )
     assert summary.loc["Hyperband", "pruned_trials"] >= 1
     assert (
         summary.loc["Hyperband", "resource_units"]
@@ -34,6 +45,7 @@ def test_conditional_space_respects_tree_constraints(
     result = run_conditional_search(smoke_config)
 
     assert not result.trials.empty
+    assert result.trials["evaluation_kind"].eq("measured").all()
     assert (
         result.trials["num_leaves"]
         <= 2 ** result.trials["max_depth"]
@@ -43,12 +55,29 @@ def test_conditional_space_respects_tree_constraints(
     assert result.trials.loc[~gbdt, "drop_rate"].notna().all()
 
 
+def test_conditional_search_excludes_unrun_queued_trials(smoke_config) -> None:
+    result = run_conditional_search(replace(smoke_config, advanced_trials=1))
+    assert result.trials["state"].tolist() == ["COMPLETE"]
+
+
+@pytest.mark.parametrize(
+    "experiment",
+    (run_multifidelity_demo, run_conditional_search, run_multiobjective_search),
+)
+def test_timeout_rejects_partial_advanced_budget(smoke_config, experiment) -> None:
+    config = replace(smoke_config, advanced_trials=2, timeout_seconds=1e-12)
+    with pytest.raises(RuntimeError, match="completed .*/2.*timeout_seconds"):
+        experiment(config)
+
+
 def test_multiobjective_returns_non_dominated_frontier(
     smoke_config: ExperimentConfig,
 ) -> None:
     result = run_multiobjective_search(smoke_config)
 
     assert not result.pareto.empty
+    assert result.pareto["evaluation_kind"].eq("measured").all()
+    assert result.trials["evaluation_kind"].eq("measured").all()
     assert result.pareto["is_pareto"].all()
     assert result.selected_trial in set(result.pareto["trial"])
     assert result.holdout_loss >= 0
@@ -60,6 +89,7 @@ def test_nested_validation_keeps_outer_folds_separate(
     result = run_nested_validation(smoke_config)
 
     assert len(result) == smoke_config.nested_outer_folds
+    assert result["evaluation_kind"].eq("measured").all()
     assert result["outer_fold"].is_unique
     assert result[
         [

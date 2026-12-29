@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from dataclasses import replace
 import json
 from pathlib import Path
 
@@ -24,11 +25,13 @@ from hpo_lab import (
     LLMParetoConfig,
     analyze_llm_regimes,
     compute_hypervolume_2d,
+    evaluate_llm_items,
     load_llm_cohort,
     pareto_mask_2d,
     run_benchmark,
     run_llm_pareto_benchmark,
     run_llm_pareto_search,
+    select_pareto_knee,
     split_llm_cohort,
 )
 from hpo_lab.cli import main as cli_main
@@ -74,6 +77,36 @@ def test_llm_config_rejects_unknown_mode() -> None:
         LLMParetoConfig.for_mode("overnight")  # type: ignore[arg-type]
 
 
+def test_repeated_seeds_cannot_inflate_simulation_sample_size(llm_smoke_config) -> None:
+    with pytest.raises(ValueError, match="duplicate seeds"):
+        replace(llm_smoke_config, seeds=(17, 17))
+
+
+@pytest.mark.parametrize(
+    "override",
+    [
+        {"grid_learning_rates": (1e-5,)},
+        {"grid_temperatures": (1.1,)},
+        {"grid_top_ps": (0.59,)},
+        {"grid_top_ps": (np.nan,)},
+        {"max_temperature": 0.1},
+        {"grid_backends": ("hf_peft", "unknown")},
+        {"grid_quantizations": ("bf16", "int8")},
+        {"grid_reasoning_efforts": ("none", "low", "extreme")},
+        {"grid_lora_ranks": (12,)},
+        {"grid_lora_alpha_ratios": (3.0,)},
+        {"grid_backends": ("hf_peft", "hf_peft")},
+    ],
+)
+def test_grid_rejects_invalid_points_even_when_trial_counts_match(
+    llm_smoke_config: LLMParetoConfig,
+    override: dict,
+) -> None:
+    config = replace(llm_smoke_config, **override)
+    with pytest.raises(ValueError, match="Grid"):
+        run_llm_pareto_benchmark(config, methods=("Grid",))
+
+
 def test_llm_config_from_env_reads_mode_and_rejects_invalid(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -96,8 +129,11 @@ def test_llm_config_from_env_reads_mode_and_rejects_invalid(
 def test_llm_cohort_is_deterministic_and_balanced() -> None:
     first = load_llm_cohort()
     second = load_llm_cohort()
+    other = load_llm_cohort(cohort_seed=19)
 
     assert first.digest == second.digest
+    assert other.cohort_seed == 19
+    assert other.digest != first.digest
     pd.testing.assert_frame_equal(first.items, second.items)
     expected_workloads = {
         "short_factual",
@@ -183,6 +219,7 @@ def test_holdout_mutation_never_leaks_into_cv_search_or_knee(
         mutated_run.cv_pareto.drop(columns=["eval_seconds"]),
     )
     assert original_run.cv_hypervolume == mutated_run.cv_hypervolume
+    assert original_run.knee_trial == mutated_run.knee_trial
     assert original_run.knee_params == mutated_run.knee_params
     assert original_run.knee_cv_error == mutated_run.knee_cv_error
     assert original_run.knee_cv_cost == mutated_run.knee_cv_cost
@@ -208,6 +245,15 @@ def test_pareto_mask_2d_filters_dominated_and_deduplicates_ties() -> None:
 
     empty_mask = pareto_mask_2d(np.array([]), np.array([]))
     assert empty_mask.dtype == bool and len(empty_mask) == 0
+
+
+def test_knee_minimizes_normalized_euclidean_distance_not_sum() -> None:
+    front = pd.DataFrame(
+        {"error": [0.10, 0.12, 0.25, 0.50], "cost": [5.0, 4.0, 3.0, 1.0]},
+        index=[11, 15, 7, 4],
+    )
+    # L1 favors (0.05, 0.75); L2 favors (0.375, 0.5) after normalization.
+    assert select_pareto_knee(front, error_col="error", cost_col="cost") == 2
 
 
 def test_compute_hypervolume_2d_matches_closed_form_geometry() -> None:
@@ -287,33 +333,25 @@ def test_equal_budget_benchmark_invariants_and_ci95(
         assert len(run.holdout_pareto) == run.holdout_pareto_size
         assert run.holdout_pareto["is_holdout_pareto"].all()
 
-        knee_rows = run.holdout_pareto.loc[run.holdout_pareto["is_knee"]]
-        assert len(knee_rows) == 1
-        knee_row = knee_rows.iloc[0]
-        row_params = {
-            "backend": str(knee_row["backend"]),
-            "lora_rank": int(knee_row["lora_rank"]),
-            "lora_alpha_ratio": float(knee_row["lora_alpha_ratio"]),
-            "learning_rate": float(knee_row["learning_rate"]),
-            "quantization": str(knee_row["quantization"]),
-            "reasoning_effort": str(knee_row["reasoning_effort"]),
-            "temperature": float(knee_row["temperature"]),
-            "top_p": float(knee_row["top_p"]),
-        }
-        assert row_params == run.knee_params
-        assert knee_row["holdout_accuracy"] == pytest.approx(
-            run.knee_holdout_accuracy
-        )
-        assert knee_row["holdout_cost_per_1k_usd"] == pytest.approx(
-            run.knee_holdout_cost
-        )
+        n_trials = 1 if run.method == "Baseline" else llm_smoke_config.n_trials
+        assert run.cv_eval_count == n_trials * llm_smoke_config.cv_folds
+        frames = [run.cv_pareto]
+        if run.method == "Baseline":
+            assert run.trials.empty
+        else:
+            assert run.trials["trial"].tolist() == list(range(1, n_trials + 1))
+            frames.append(run.trials)
+        for frame in frames:
+            assert frame["evaluation_kind"].eq("simulated").all()
+            knee = frame.loc[frame["is_knee"]]
+            assert knee["trial"].tolist() == [run.knee_trial]
+            assert knee.iloc[0][list(PARAM_KEYS)].to_dict() == run.knee_params
 
-        if run.method != "Baseline":
-            assert len(run.trials) == llm_smoke_config.n_trials
-            assert (
-                run.cv_eval_count
-                == llm_smoke_config.n_trials * llm_smoke_config.cv_folds
-            )
+        frontier = run.holdout_pareto
+        assert frontier["is_knee"].equals(frontier["trial"] == run.knee_trial)
+        for row in frontier.loc[frontier["is_knee"]].itertuples():
+            assert row.holdout_accuracy == pytest.approx(run.knee_holdout_accuracy)
+            assert row.holdout_cost_per_1k_usd == pytest.approx(run.knee_holdout_cost)
 
     # Smoke uses 2 seeds (17, 42) -> Student-t CI with df=1
     assert llm_smoke_config.seeds == (17, 42)
@@ -335,6 +373,37 @@ def test_equal_budget_benchmark_invariants_and_ci95(
             )
             assert np.isfinite(observed)
             assert observed == pytest.approx(expected)
+
+
+def test_cv_knee_survives_in_trials_when_dominated_on_holdout(
+    llm_smoke_result: LLMParetoBenchmarkResult,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    reference = next(run for run in llm_smoke_result.runs if run.method == "Grid")
+    split = split_llm_cohort(llm_smoke_result.cohort, seed=reference.seed)
+    holdout_ids = set(split.holdout_items["item_id"])
+    scored = []
+
+    def score(items: pd.DataFrame, params: dict) -> dict[str, float]:
+        metrics = evaluate_llm_items(items, params)
+        if set(items["item_id"]) == holdout_ids:
+            scored.append(tuple(params[key] for key in PARAM_KEYS))
+            if params == reference.knee_params:
+                metrics.update(error_rate=1.0, accuracy=0.0, cost_per_1k_usd=8.0)
+        return metrics
+
+    monkeypatch.setattr("hpo_lab.llm_pareto.evaluate_llm_items", score)
+    run = run_llm_pareto_search(
+        "Grid", split, llm_smoke_result.config, seed=reference.seed
+    )
+    expected = set(run.cv_pareto[list(PARAM_KEYS)].itertuples(index=False, name=None))
+    assert set(scored) == expected
+    assert len(scored) == len(expected) == run.holdout_eval_count
+    assert run.knee_trial == reference.knee_trial
+    assert run.trials.loc[run.trials["is_knee"], "trial"].tolist() == [run.knee_trial]
+    assert run.knee_holdout_accuracy == 0.0
+    assert run.knee_trial not in set(run.holdout_pareto["trial"])
+    assert not run.holdout_pareto["is_knee"].any()
 
 
 def test_benchmark_rejects_duplicate_and_unknown_methods(
@@ -366,11 +435,23 @@ def test_benchmark_is_deterministic_across_runs(
 
 
 # ---------------------------------------------------------------------------
-# 5. Domain physics & regime decomposition (analyze_llm_regimes)
+# 5. Simulator assumptions and regime decomposition (analyze_llm_regimes)
 # ---------------------------------------------------------------------------
 
 
-def test_regime_decomposition_domain_physics() -> None:
+def test_regime_analysis_ignores_holdout_items() -> None:
+    cohort = load_llm_cohort()
+    split = split_llm_cohort(cohort, seed=17, test_size=0.3)
+    expected = analyze_llm_regimes(cohort, seed=17, test_size=0.3)
+    items = cohort.items.copy()
+    holdout = items["item_id"].isin(split.holdout_items["item_id"])
+    items.loc[holdout, "prompt_tokens"] *= 5
+    actual = analyze_llm_regimes(replace(cohort, items=items), seed=17, test_size=0.3)
+    for before, after in zip(expected, actual):
+        pd.testing.assert_frame_equal(before, after)
+
+
+def test_regime_decomposition_reflects_simulator_assumptions() -> None:
     cohort = load_llm_cohort()
     workload_df, lora_df = analyze_llm_regimes(cohort)
 
@@ -433,16 +514,32 @@ def test_benchmark_save_exports_expected_artifacts(
         "pareto.csv",
         "summary.csv",
         "config.json",
+        "environment.json",
         "knee_params.json",
     }
     assert expected_files == {path.name for path in output.iterdir()}
 
-    for csv_name in ("runs.csv", "trials.csv", "pareto.csv", "summary.csv"):
-        assert not pd.read_csv(output / csv_name).empty
+    frames = {path.stem: pd.read_csv(path) for path in output.glob("*.csv")}
+    for frame in frames.values():
+        assert set(frame["evaluation_kind"]) == {"simulated"}
+    runs, trials = frames["runs"], frames["trials"]
+    assert set(runs["knee_rule"]) == {"minmax_cv_error_cost_euclidean_to_ideal"}
+    selected = trials.loc[trials["is_knee"], ["method", "seed", "trial"]]
+    pd.testing.assert_frame_equal(
+        runs.loc[runs.method != "Baseline", ["method", "seed", "knee_trial"]].reset_index(drop=True),
+        selected.rename(columns={"trial": "knee_trial"}).reset_index(drop=True),
+    )
 
     config_data = json.loads((output / "config.json").read_text(encoding="utf-8"))
     assert config_data["cohort"]["digest"] == llm_smoke_result.cohort.digest
-    assert config_data["experiment"]["mode"] == "smoke"
+    assert config_data["cohort"]["cohort_seed"] == 2026
+    assert config_data["cohort"]["evaluation_kind"] == "simulated"
+    assert config_data["cohort"]["scoring_kind"] == "expected_correctness"
+    assert config_data["experiment"] == json.loads(
+        json.dumps(llm_smoke_result.config.as_dict())
+    )
+    environment = json.loads((output / "environment.json").read_text(encoding="utf-8"))
+    assert environment["packages"]["optuna"]
 
     knee_data = json.loads(
         (output / "knee_params.json").read_text(encoding="utf-8")
@@ -492,7 +589,10 @@ def test_all_llm_plot_functions_return_valid_figures(
             plt.close(fig)
 
 
-def test_cli_llm_pareto_runs_and_writes_artifacts(tmp_path: Path) -> None:
+def test_cli_llm_pareto_runs_and_writes_artifacts(
+    llm_smoke_config: LLMParetoConfig,
+    tmp_path: Path,
+) -> None:
     exit_code = cli_main(
         [
             "llm-pareto",
@@ -512,11 +612,15 @@ def test_cli_llm_pareto_runs_and_writes_artifacts(tmp_path: Path) -> None:
         "pareto.csv",
         "summary.csv",
         "config.json",
+        "environment.json",
         "knee_params.json",
         "llm-pareto-frontier.png",
         "llm-hypervolume-ci.png",
     }
     assert expected.issubset({path.name for path in tmp_path.iterdir()})
+    config = json.loads((tmp_path / "config.json").read_text(encoding="utf-8"))
+    assert config["experiment"]["methods"] == ["MOTPE"]
+    assert config["experiment"]["n_trials"] == llm_smoke_config.n_trials
     assert set(pd.read_csv(tmp_path / "summary.csv")["method"]) == {
         "Baseline",
         "MOTPE",

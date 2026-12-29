@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from dataclasses import replace
+
 import pytest
 
 from hpo_lab import ExperimentConfig
@@ -23,3 +25,46 @@ def test_grid_matches_shared_trial_budget(mode: str) -> None:
 def test_unknown_mode_is_rejected() -> None:
     with pytest.raises(ValueError, match="Unknown mode"):
         ExperimentConfig.for_mode("overnight")  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize(
+    ("key", "value"),
+    (
+        ("n_trials", 0),
+        ("advanced_trials", -1),
+        ("nested_trials", 0),
+        ("cv_folds", 1),
+        ("nested_inner_folds", 0),
+        ("nested_outer_folds", 1),
+        ("n_jobs", 0),
+        ("timeout_seconds", float("nan")),
+        ("min_learning_rate", 0),
+        ("max_n_estimators", 799),
+        ("seeds", ()),
+        ("seeds", (42, 42)),
+        ("min_resource", 0),
+        ("max_resource", 10),
+        ("reduction_factor", 1),
+    ),
+)
+def test_invalid_budgets_fail_before_execution(smoke_config, key, value) -> None:
+    message = key.removeprefix("min_").removeprefix("max_")
+    with pytest.raises(ValueError, match=message):
+        replace(smoke_config, **{key: value})
+
+
+@pytest.mark.parametrize(
+    ("key", "values", "message"),
+    (
+        ("grid_learning_rates", (0.003, 0.003), "duplicate"),
+        ("grid_learning_rates", (0.001, 0.3), "within"),
+        ("grid_max_depths", (2, 11), "within"),
+        ("grid_max_depths", (2, 3.5), "integers"),
+        ("grid_n_estimators", (100, 795), "steps of 10"),
+    ),
+)
+def test_candidates_checked_only_for_grid(smoke_config, key, values, message) -> None:
+    config = replace(smoke_config, **{key: values})
+    config.validate_methods(("TPE",))
+    with pytest.raises(ValueError, match=message):
+        config.validate_methods(("Grid",))
